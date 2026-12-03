@@ -91,6 +91,7 @@ pub mod list;
 pub mod object;
 pub mod pipeline;
 pub mod prebuilt;
+pub mod prebuild_v2;
 #[cfg(windows)]
 pub mod own;
 #[cfg(windows)]

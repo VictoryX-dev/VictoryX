@@ -1,5 +1,5 @@
 use super::*;
-use crate::host::draw_inputs::{ExactWrite, Kind};
+use crate::host::draw_inputs::{DrawInputScope, Kind};
 use crate::shadow::Shadow;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
 
@@ -154,7 +154,7 @@ fn counted(
 
 fn resolve(
     list: &HostList,
-    writer: Option<&ExactWrite>,
+    writer: &DrawInputScope,
     at: u64,
     len: u64,
     kind: Kind,
@@ -211,7 +211,7 @@ fn incoming_writer(gpu: &Host, payload: &Pipe, worker: &Pipe, enabled: bool) -> 
     let candidate = second.draw_input_writer(|| enabled);
     let argument = resolve(
         &second,
-        candidate.as_ref(),
+        &candidate,
         x.root + ARG,
         32,
         Kind::Argument,
@@ -219,7 +219,7 @@ fn incoming_writer(gpu: &Host, payload: &Pipe, worker: &Pipe, enabled: bool) -> 
     )?;
     let count = resolve(
         &second,
-        candidate.as_ref(),
+        &candidate,
         x.root + COUNT,
         4,
         Kind::Count,
@@ -273,7 +273,7 @@ fn full_copy(gpu: &Host, payload: &Pipe, worker: &Pipe, enabled: bool) -> Result
     let candidate = list.draw_input_writer(|| enabled);
     let argument = resolve(
         &list,
-        candidate.as_ref(),
+        &candidate,
         x.root + ARG,
         32,
         Kind::Argument,
@@ -281,7 +281,7 @@ fn full_copy(gpu: &Host, payload: &Pipe, worker: &Pipe, enabled: bool) -> Result
     )?;
     let count = resolve(
         &list,
-        candidate.as_ref(),
+        &candidate,
         x.root + COUNT,
         4,
         Kind::Count,
@@ -293,7 +293,7 @@ fn full_copy(gpu: &Host, payload: &Pipe, worker: &Pipe, enabled: bool) -> Result
     list.begin_draw_input_trace();
     let index = resolve(
         &list,
-        candidate.as_ref(),
+        &candidate,
         x.root + INDEX,
         4,
         Kind::Index,
@@ -301,7 +301,7 @@ fn full_copy(gpu: &Host, payload: &Pipe, worker: &Pipe, enabled: bool) -> Result
     )?;
     let vertices = resolve(
         &list,
-        candidate.as_ref(),
+        &candidate,
         x.root + VERTEX,
         32,
         Kind::Vertex,

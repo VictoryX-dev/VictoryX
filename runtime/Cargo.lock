@@ -682,6 +682,7 @@ dependencies = [
  "victory-core",
  "victory-formats",
  "victory-pipeline",
+ "victory-prebuild",
  "victory-shader",
  "windows",
  "windows-sys",
@@ -736,6 +737,13 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-core",
+]
+
+[[package]]
+name = "victory-prebuild"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

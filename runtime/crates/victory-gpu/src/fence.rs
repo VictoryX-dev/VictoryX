@@ -38,11 +38,67 @@ struct Fence {
     /// Events to set once the value reaches theirs (handles as integers),
     /// and when each was asked for (`crate::spikes::now`), for the spike line.
     waiters: Mutex<Vec<(u64, usize, Option<std::time::Instant>)>>,
+    /// Strictly monotonic provenance identity under `VICTORY_PREBUILD_V2=1`
+    /// (`0` when disabled so `Drop` takes zero locks, R4-2).
+    #[cfg(windows)]
+    v2_id: u64,
+    #[cfg(all(test, windows))]
+    drop_probe: DropProbe,
+}
+
+#[cfg(all(test, windows))]
+#[derive(Default)]
+struct DropProbe(Option<Box<dyn FnOnce() + Send>>);
+
+#[cfg(all(test, windows))]
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+#[cfg(windows)]
+static NEXT_FENCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(windows)]
+impl Drop for Fence {
+    fn drop(&mut self) {
+        // Clean up provenance strictly BEFORE Box deallocation so the allocator
+        // cannot recycle this object's address while cleanup is pending, and
+        // delayed queued operations carrying `self.v2_id` cannot republish
+        // metadata (R4-2). Zero locks when `VICTORY_PREBUILD_V2=0` (`v2_id == 0`).
+        if self.v2_id != 0 {
+            crate::prebuild_v2::on_fence_released(self.v2_id);
+        }
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
+}
+
+/// Returns the strictly monotonic provenance ID of live fence `this`
+/// (`0` when `this` is null or `VICTORY_PREBUILD_V2=0` with zero locks, R4-2).
+#[cfg(windows)]
+pub(crate) fn fence_id(this: This) -> u64 {
+    if this.is_null() || !crate::prebuild_v2::on() {
+        return 0;
+    }
+    fence(this).v2_id
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_fence_id(this: This) -> u64 {
+    fence_id(this)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_set_drop_probe(this: This, f: impl FnOnce() + Send + 'static) {
+    // SAFETY: test holds exclusive access to live `Fence` prior to final `Release()`.
+    unsafe { (*this.cast_mut().cast::<Fence>()).drop_probe = DropProbe(Some(Box::new(f))) };
 }
 
 pub(crate) extern "system" fn create(
@@ -52,12 +108,33 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // Validate requested interface and output pointer BEFORE allocating
+    // `v2_id`, registering provenance, or constructing `Box<Fence>` (R4-2).
+    if !object::is(iid, &FENCE_IIDS) {
+        return object::answer(FENCE, iid, None, out);
+    }
+    if out.is_null() {
+        return object::S_FALSE;
+    }
     tracing::debug!(initial, flags, "fence");
+    #[cfg(windows)]
+    let v2_id = if crate::prebuild_v2::on() {
+        let id = NEXT_FENCE_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(id != 0, "fence v2_id overflowed u64");
+        crate::prebuild_v2::on_fence_created(id, initial);
+        id
+    } else {
+        0
+    };
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        #[cfg(windows)]
+        v2_id,
+        #[cfg(all(test, windows))]
+        drop_probe: DropProbe::default(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -227,13 +304,22 @@ pub(crate) fn set(this: This, value: u64) {
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast()) };
     }
 }
-pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+/// Signals `this` on behalf of a command queue (`queue::signal` fallback)
+/// without recording a CPU `ID3D12Fence::Signal` origin (R3-2).
+pub(crate) fn signal_from_queue(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
     crate::queue::release_held(false);
     S_OK
+}
+pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    #[cfg(windows)]
+    if crate::prebuild_v2::on() {
+        crate::prebuild_v2::note_cpu_fence_signal(fence(this).v2_id, value);
+    }
+    signal_from_queue(this, value)
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {

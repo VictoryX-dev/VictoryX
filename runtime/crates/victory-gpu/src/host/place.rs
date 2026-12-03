@@ -393,10 +393,18 @@ impl HostList {
         };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        if exact && crate::prebuild_v2::on() {
+            to.gpu_writes_exact_copy(self, dst as u64, len as u64);
+        } else {
+            to.gpu_writes(self, dst as u64, len as u64);
+        }
         let mut deferred = self.deferred();
-        deferred.title_written();
-        if exact && draw_inputs::on() {
+        if exact {
+            deferred.title_written_caches();
+        } else {
+            deferred.title_written();
+        }
+        if exact && (draw_inputs::on() || crate::prebuild_v2::on()) {
             self.exact_draw_input(&mut deferred, &to, dst as u64, len as u64);
         }
         deferred.copies.push(Step::Placed(Placed {
@@ -408,6 +416,132 @@ impl HostList {
         }));
         self.changed_something();
         true
+    }
+
+    /// Merges an overlapping GPU-copied subrange `[guest_addr, guest_addr + len)`
+    /// from `src` into `dst` directly on this open command list using targeted
+    /// Enhanced Barriers (`to_copy_source`/`to_copy_dest` -> `CopyBufferRegion`
+    /// -> `from_copy_source`/`from_copy_dest`), resolving
+    /// `InputResolution::RequiresSync` explicitly (F-01, N-06).
+    ///
+    /// Returns `false` if `[guest_addr, guest_addr + len)` falls outside either
+    /// `dst.span()` or `src.span()`, or if Enhanced Barriers (`targeted()`) are
+    /// unavailable (preventing legacy `D3D12_RESOURCE_STATE_COPY_DEST` leaks).
+    pub(super) fn merge_draw_input_subrange(
+        &self,
+        dst: &Shadow,
+        src: &Shadow,
+        guest_addr: u64,
+        len: u64,
+    ) -> bool {
+        if len == 0 || dst.buffer.as_raw() == src.buffer.as_raw() {
+            return false;
+        }
+        let Some(end) = guest_addr.checked_add(len) else {
+            return false;
+        };
+        let (dst_start, dst_len) = dst.span();
+        let (src_start, src_len) = src.span();
+        let (Some(dst_end), Some(src_end)) =
+            (dst_start.checked_add(dst_len), src_start.checked_add(src_len))
+        else {
+            return false;
+        };
+        if guest_addr < dst_start || end > dst_end || guest_addr < src_start || end > src_end {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        let Some(list) = targeted(host, &self.list) else {
+            return false;
+        };
+        self.keep(&dst.buffer);
+        self.keep(&src.buffer);
+        let (dst_off, src_off) = (dst.offset(guest_addr), src.offset(guest_addr));
+        // SAFETY: open host list, live shadow buffers retained via `self.keep`,
+        // `[guest_addr, end)` verified strictly inside both `dst.span()` and
+        // `src.span()`, and Enhanced Barriers cleanly restore both buffers from
+        // `COPY_SOURCE`/`COPY_DEST` back to common.
+        unsafe {
+            barriers(&list, &[to_copy_source(&src.buffer), to_copy_dest(&dst.buffer)]);
+            self.list.CopyBufferRegion(&dst.buffer, dst_off, &src.buffer, src_off, len);
+            barriers(&list, &[from_copy_source(&src.buffer), from_copy_dest(&dst.buffer)]);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn supports_targeted(&self, host: &Host) -> bool {
+        targeted(host, &self.list).is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_upload_to_shadow(
+        &self,
+        host: &Host,
+        dst: &Shadow,
+        guest_addr: u64,
+        upload: &ID3D12Resource,
+        len: u64,
+    ) {
+        self.keep(&dst.buffer);
+        self.keep(upload);
+        let dst_off = dst.offset(guest_addr);
+        if let Some(list) = targeted(host, &self.list) {
+            // SAFETY: open test command list, live upload and shadow buffers.
+            unsafe {
+                barriers(&list, &[to_copy_dest(&dst.buffer)]);
+                self.list.CopyBufferRegion(&dst.buffer, dst_off, upload, 0, len);
+                barriers(&list, &[from_copy_dest(&dst.buffer)]);
+            }
+        } else {
+            // SAFETY: open test command list, live upload and shadow buffers.
+            unsafe {
+                wait_for_all(host, &self.list);
+                self.list.CopyBufferRegion(&dst.buffer, dst_off, upload, 0, len);
+                wait_for_all(host, &self.list);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_copy_to_readback(
+        &self,
+        host: &Host,
+        src: &Shadow,
+        guest_addr: u64,
+        readback: &ID3D12Resource,
+        len: u64,
+    ) {
+        self.keep(&src.buffer);
+        self.keep(readback);
+        let src_off = src.offset(guest_addr);
+        if let Some(list) = targeted(host, &self.list) {
+            // SAFETY: open test command list, live shadow and readback buffers.
+            unsafe {
+                barriers(&list, &[to_copy_source(&src.buffer)]);
+                self.list.CopyBufferRegion(readback, 0, &src.buffer, src_off, len);
+                barriers(&list, &[from_copy_source(&src.buffer)]);
+            }
+        } else {
+            // SAFETY: open test command list, live shadow and readback buffers.
+            unsafe {
+                wait_for_all(host, &self.list);
+                self.list.CopyBufferRegion(readback, 0, &src.buffer, src_off, len);
+                wait_for_all(host, &self.list);
+            }
+        }
+    }
+
+    /// Emits a conservative command-list barrier when a draw input overlaps a
+    /// non-exact GPU producer (`WriteKind::GpuShaderUav`) or unsynchronized
+    /// hazard (F-01, F-03).
+    pub(super) fn emit_coherence_barrier(&self) {
+        if let Some(host) = host() {
+            // SAFETY: open host list.
+            unsafe { wait_for_all(host, &self.list) };
+        }
     }
 
     /// [`HostList::place_copy`]'s copy with buffer barriers ([`states`]).

@@ -179,6 +179,19 @@ fn release_with<T>(this: This, recorded: Option<fn(This) -> u64>) -> u32 {
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let address = this as usize;
+            #[cfg(windows)]
+            {
+                // Remove from authoritative `LIVE_RESOURCES` and invalidate
+                // watching `CompactRecording`s (SeqCst) strictly BEFORE
+                // checking `rematerialize_barrier_active()` / `untranslated()`.
+                // Any concurrent `build()` / `rematerialize()` holding a
+                // `RematerializeBarrier` that observes `is_live_resource == true`
+                // or `invalidated == false` is guaranteed to force `deferred_free`
+                // below, closing every lookup-to-dereference UAF window (F-04, N-01, R3-3).
+                // Zero locks when `VICTORY_PREBUILD_V2=0` (`OnceLock::get()` is `None`).
+                crate::resource::live_resources_remove(address);
+                crate::list::thin::on_guest_object_released(address);
+            }
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
                 let mut data = private_data();
@@ -189,9 +202,12 @@ fn release_with<T>(this: This, recorded: Option<fn(This) -> u64>) -> u32 {
                 }
             }
             #[cfg(windows)]
-            // (`VICTORY_RETIRE_BY_OWNER=0`: freed at once, as RC2.)
+            // (`VICTORY_RETIRE_BY_OWNER=0`: freed at once as RC2 unless an active
+            // `RematerializeBarrier` requires deferred retirement regardless of
+            // `VICTORY_AB` transitions, R3-3.)
             if let Some(at_release) = recorded
-                && crate::host::retire_by_owner()
+                && (crate::host::retire_by_owner()
+                    || crate::list::thin::rematerialize_barrier_active())
                 && let Some(newest) = crate::list::thin::untranslated()
             {
                 // (Timed: what the release itself does under the owner

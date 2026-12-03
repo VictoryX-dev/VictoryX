@@ -652,3 +652,954 @@ fn frame_of_refreshes() {
     #[cfg(feature = "diagnostics")]
     println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
 }
+
+#[test]
+fn legacy_concurrent_replay_check_is_lock_free_when_prebuild_v2_is_off() {
+    if crate::prebuild_v2::on() {
+        return;
+    }
+    let Some(host) = super::host() else {
+        return;
+    };
+    let list = host.new_list().expect("allocate test host list");
+    list.close();
+    // Holding `list.deferred()` on the same thread proves `is_concurrent_replay_safe()`
+    // short-circuits immediately without acquiring `deferred`, `states`, `stencil_states`,
+    // `twins`, or `template` (F-14).
+    let _guard = list.deferred();
+    assert!(!list.is_concurrent_replay_safe());
+}
+
+#[test]
+fn copy_mapped_preserving_keeps_fallback_bytes_in_unmapped_holes_f06() {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // Reserve 2 x 64 KiB, commit only page 0 so page 1 is an unmapped hole.
+    // SAFETY: test-local virtual address reservation freed before returning.
+    let base = unsafe {
+        VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize
+    };
+    assert_ne!(base, 0);
+    // SAFETY: commit page 0 within the 2-page reservation.
+    let p0 = unsafe { VirtualAlloc(base as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) as *mut u8 };
+    assert_eq!(p0 as usize, base);
+    unsafe { std::ptr::write_bytes(p0, 0x5A, PAGE) };
+
+    let fallback = vec![0xEEu8; 2 * PAGE];
+    let mut dst = vec![0x11u8; 2 * PAGE];
+    let before = super::thread_source_zero_count();
+    let had_hole = super::copy_mapped_preserving_from(
+        dst.as_mut_ptr(),
+        base as *const u8,
+        fallback.as_ptr(),
+        2 * PAGE,
+    );
+    assert!(had_hole, "uncommitted page 1 must report a sparse hole");
+    assert_ne!(
+        super::thread_source_zero_count(),
+        before,
+        "thread_source_zero_count must increment on sparse fallback"
+    );
+    assert!(
+        dst[..PAGE].iter().all(|&b| b == 0x5A),
+        "committed page 0 must copy live guest bytes"
+    );
+    assert!(
+        dst[PAGE..].iter().all(|&b| b == 0xEE),
+        "uncommitted page 1 must preserve fallback/GPU bytes instead of writing zeros (F-06)"
+    );
+    // SAFETY: release our test reservation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+#[test]
+fn transient_zero_preserves_shadow_bytes_and_invalidates_copied_ranges_f06() {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+    let _no_cache = crate::prebuild_v2::ScopedNoCacheZeros::enable();
+    let len = 2 * PAGE;
+    let region = title(len, false);
+    let data = memory(len);
+    let shadow = Shadow::unbacked(region as u64, data, len as u64, false);
+
+    let nothing_new_in_ask = |expected: bool, what: &str| {
+        // Match `unchanged_ranges_are_known`: `watch::nothing_new()` requires an
+        // active `ask_once` window; retry briefly if a parallel test ended it.
+        let mut known = false;
+        for _ in 0..100 {
+            crate::watch::ask_once(&[(region, region + len)]);
+            known = shadow.nothing_new(region, len);
+            crate::watch::ask_once_end();
+            if known == expected {
+                break;
+            }
+        }
+        assert_eq!(known, expected, "{what}");
+    };
+
+    // Step 1: initial clean refresh populates both `copied.pages` and `copied.ranges`.
+    // SAFETY: `region` is a committed 2-page write-watched test allocation.
+    unsafe {
+        std::ptr::write_bytes(region as *mut u8, 0xAA, PAGE);
+        std::ptr::write_bytes((region + PAGE) as *mut u8, 0xBB, PAGE);
+    }
+    submission(&[(shadow.clone(), region, len)], 1);
+    let host_bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    assert!(host_bytes[..PAGE].iter().all(|&b| b == 0xAA));
+    assert!(host_bytes[PAGE..].iter().all(|&b| b == 0xBB));
+    nothing_new_in_ask(
+        true,
+        "clean refresh must establish both page and whole-range freshness",
+    );
+
+    // Step 2: write both pages (dirtying both in write-watch), then mark page 1
+    // `PAGE_NOACCESS` before refresh so `ReadProcessMemory` hits the `read_sparse`
+    // transient hole path while preserving write-watch dirty state deterministically.
+    // SAFETY: changing protection on page 1 of our private test reservation.
+    let mut old_protect = 0u32;
+    unsafe {
+        std::ptr::write_bytes(region as *mut u8, 0x55, PAGE);
+        std::ptr::write_bytes((region + PAGE) as *mut u8, 0x77, PAGE);
+        assert_ne!(
+            VirtualProtect((region + PAGE) as *const _, PAGE, PAGE_NOACCESS, &mut old_protect),
+            0
+        );
+    }
+    submission(&[(shadow.clone(), region, len)], 1);
+
+    let host_bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    assert!(
+        host_bytes[..PAGE].iter().all(|&b| b == 0x55),
+        "committed page 0 must reflect the new write"
+    );
+    assert!(
+        host_bytes[PAGE..].iter().all(|&b| b == 0xBB),
+        "transiently unmapped page 1 must preserve prior bytes instead of caching zeros (F-06)"
+    );
+    nothing_new_in_ask(
+        false,
+        "transient zero MUST invalidate both copied.pages and copied.ranges so nothing_new returns false (F-06)",
+    );
+
+    // Step 3: restore access on page 1 (without writing yet — still stale from Step 2!),
+    // write fresh bytes, and verify clean automatic recovery.
+    // SAFETY: restoring PAGE_READWRITE on page 1 inside our private reservation.
+    unsafe {
+        assert_ne!(
+            VirtualProtect((region + PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old_protect),
+            0
+        );
+    }
+    nothing_new_in_ask(
+        false,
+        "page 1 must remain stale after protection restore until re-read cleanly (F-06)",
+    );
+    // SAFETY: page 1 is writable again.
+    unsafe {
+        std::ptr::write_bytes((region + PAGE) as *mut u8, 0xCC, PAGE);
+    }
+    submission(&[(shadow.clone(), region, len)], 1);
+    let host_bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    assert!(
+        host_bytes[PAGE..].iter().all(|&b| b == 0xCC),
+        "page 1 must recover new guest bytes automatically once mapped"
+    );
+    nothing_new_in_ask(true, "remapped page 1 must re-establish freshness");
+
+    // Step 4: deferred copy path (`host::send::take` / `ordered_put`) calls `mark_pages_stale`.
+    shadow.mark_pages_stale(region + PAGE, region + len);
+    nothing_new_in_ask(
+        false,
+        "deferred transient-zero invalidation must clear both copied.pages and copied.ranges (F-06)",
+    );
+}
+
+/// Serializes tests mutating global `COHERENCE` / `on_fence_landed` with high
+/// synthetic submission IDs so parallel tests cannot retire each other's
+/// in-flight intervals or share `queue_sync` entries mid-test.
+static TEST_COHERENCE_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn coherence_on_fence_landed_retires_intervals_readers_and_queue_sync_f02() {
+    let _coh_guard = TEST_COHERENCE_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+    let len = PAGE;
+    let base = 0x5A00_0000_0000u64;
+    let d1 = memory(len);
+    let d2 = memory(len);
+    let d3 = memory(len);
+    let writer = Shadow::unbacked(base, d1, len as u64, false);
+    let default = Shadow::unbacked(base, d2, len as u64, false);
+    let writer2 = Shadow::unbacked(base + 0x1_0000, d3, len as u64, false);
+
+    // Use high private fence/submission IDs so parallel tests cannot collide.
+    let sub1 = 900_000_010u64;
+    let sub2 = 900_000_020u64;
+    let fence_id = 0xDEAD_BEEF_1234u64;
+    crate::prebuild_v2::on_fence_created(fence_id, 0);
+
+    // 1. Producer executes Sub 10 on COMPUTE (kind = 2): publishes ExactGpuCopy
+    //    at `base` and registers an in-flight reader on `[base + 0x2_0000, +len)`.
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(2);
+        crate::prebuild_v2::note_queue_submitted(sub1);
+        crate::prebuild_v2::record_submitted_gpu_write(
+            &writer,
+            base,
+            len as u64,
+            sub1,
+            victory_prebuild::WriteKind::ExactGpuCopy,
+        );
+        crate::prebuild_v2::register_in_flight_reader(base + 0x2_0000, len as u64, sub1);
+    }
+    // Simulate DIRECT submitting an unrelated intermediate submission (sub1 + 5)
+    // BEFORE COMPUTE issues Signal(F, 1): producer-queue attribution (N-05)
+    // MUST stamp COMPUTE's signal with `sub1`, NOT DIRECT's `sub1 + 5`!
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(0);
+        crate::prebuild_v2::note_queue_submitted(sub1 + 5);
+    }
+    crate::prebuild_v2::note_queue_signal(2, fence_id, 1);
+
+    // Producer executes Sub 20 on COMPUTE (kind = 2) and signals `fence_val = 2`:
+    // writes `[base + 0x1_0000, +len)` and reads `[base + 0x3_0000, +len)`.
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(2);
+        crate::prebuild_v2::note_queue_submitted(sub2);
+        crate::prebuild_v2::record_submitted_gpu_write(
+            &writer2,
+            base + 0x1_0000,
+            len as u64,
+            sub2,
+            victory_prebuild::WriteKind::ExactGpuCopy,
+        );
+        crate::prebuild_v2::register_in_flight_reader(base + 0x3_0000, len as u64, sub2);
+    }
+    crate::prebuild_v2::note_queue_signal(2, fence_id, 2);
+
+    // 2. Consumer executes on DIRECT (kind = 0) BEFORE any Wait:
+    //    MUST report hazards on BOTH Sub 10 and Sub 20 (RAW + WAR).
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(0);
+        assert!(
+            crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &default),
+            "distinct backing overlapping in-flight GPU write must require sync (F-01/F-02)"
+        );
+        assert!(
+            crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &writer),
+            "unsynchronized cross-queue read on same backing must require sync (F-02)"
+        );
+        assert!(
+            crate::prebuild_v2::submission_write_has_reader_hazard(base + 0x2_0000, len as u64),
+            "cross-queue write overlapping active in-flight reader must report WAR hazard (F-02)"
+        );
+        assert!(
+            crate::prebuild_v2::submission_read_requires_sync(
+                base + 0x1_0000,
+                len as u64,
+                &writer2
+            ),
+            "unsynchronized Sub 20 cross-queue write must require sync"
+        );
+    }
+
+    // 3. N-05 critical over-sync check: DIRECT waits ONLY on `fence_val = 1`!
+    //    Must sync ONLY up to Sub 10 (`min(host_sub)` for `v >= 1`), NEVER
+    //    granting sync authority for future Sub 20 (`fence_val = 2`)!
+    crate::prebuild_v2::note_queue_wait(0, fence_id, 1);
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(0);
+        assert!(
+            !crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &writer),
+            "Wait(F, 1) must clear Sub 10 same-backing cross-queue hazard"
+        );
+        assert!(
+            crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &default),
+            "distinct backing still requires sync until producer lands"
+        );
+        assert!(
+            !crate::prebuild_v2::submission_write_has_reader_hazard(base + 0x2_0000, len as u64),
+            "Wait(F, 1) must clear Sub 10 WAR reader hazard"
+        );
+        assert!(
+            crate::prebuild_v2::submission_read_requires_sync(
+                base + 0x1_0000,
+                len as u64,
+                &writer2
+            ),
+            "Wait(F, 1) MUST NOT falsely synchronize future Signal(F, 2) / Sub 20 RAW hazard (N-05)"
+        );
+        assert!(
+            crate::prebuild_v2::submission_write_has_reader_hazard(base + 0x3_0000, len as u64),
+            "Wait(F, 1) MUST NOT falsely clear future Signal(F, 2) / Sub 20 WAR hazard (N-05)"
+        );
+    }
+
+    // 4. Waiting on `fence_val = 2` now clears Sub 20 as well.
+    crate::prebuild_v2::note_queue_wait(0, fence_id, 2);
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(0);
+        assert!(
+            !crate::prebuild_v2::submission_read_requires_sync(
+                base + 0x1_0000,
+                len as u64,
+                &writer2
+            ),
+            "Wait(F, 2) must synchronize Sub 20 same-backing read"
+        );
+        assert!(
+            !crate::prebuild_v2::submission_write_has_reader_hazard(base + 0x3_0000, len as u64),
+            "Wait(F, 2) must clear Sub 20 WAR reader hazard"
+        );
+    }
+
+    // 5. `on_fence_landed(sub2)` (actual `bury()` path) MUST unconditionally
+    //    retire intervals and readers even when `LeaseManager::in_flight` is empty (F-02).
+    crate::prebuild_v2::on_fence_landed(sub2);
+    crate::prebuild_v2::on_fence_released(fence_id);
+    {
+        let _q = crate::prebuild_v2::enter_submit_queue(0);
+        assert!(
+            !crate::prebuild_v2::submission_read_requires_sync(base, len as u64, &default),
+            "on_fence_landed MUST unconditionally retire completed CoherenceTracker intervals (F-02)"
+        );
+    }
+    crate::prebuild_v2::on_shadow_retired(writer.id());
+    crate::prebuild_v2::on_shadow_retired(default.id());
+    crate::prebuild_v2::on_shadow_retired(writer2.id());
+}
+
+#[test]
+fn fence_provenance_retains_hazards_on_retired_multiproducer_cpu_repeated_and_same_kind_queues_r3_2() {
+    let _coh_guard = TEST_COHERENCE_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+    let len = PAGE;
+    let base = 0x5C00_0000_0000u64;
+    let mk = |off: u64| Shadow::unbacked(base + off, memory(len), len as u64, false);
+
+    // Case A (R3-2a): Retired prior Signal(F, 1) (Sub 10) + future in-flight Signal(F, 2) (Sub 20)
+    // -> Wait(F, 1) MUST NOT grant synchronization authority for Sub 20!
+    {
+        let w1 = mk(0);
+        let w2 = mk(0x1_0000);
+        let f_retired = 0xFA01_0001u64;
+        crate::prebuild_v2::on_fence_created(f_retired, 0);
+        let sub10 = 910_000_010u64;
+        let sub20 = 910_000_020u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::note_queue_submitted(sub10);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w1,
+                base,
+                len as u64,
+                sub10,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal(2, f_retired, 1);
+        // Sub 10 lands and retires Signal(F, 1), recording external_or_retired_max = 1.
+        crate::prebuild_v2::on_fence_landed(sub10);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::note_queue_submitted(sub20);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w2,
+                base + 0x1_0000,
+                len as u64,
+                sub20,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+            crate::prebuild_v2::register_in_flight_reader(base + 0x2_0000, len as u64, sub20);
+        }
+        crate::prebuild_v2::note_queue_signal(2, f_retired, 2);
+
+        // DIRECT executes Wait(F, 1) (already satisfied by retired Sub 10):
+        // Sub 20 MUST remain hazardous for BOTH RAW (including RELAY=2 cross-queue) AND WAR!
+        crate::prebuild_v2::note_queue_wait(0, f_retired, 1);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(base + 0x1_0000, len as u64, &w2),
+                "Wait(F, 1) after retired Signal(F, 1) MUST NOT clear future Sub 20 RAW hazard (R3-2)"
+            );
+            assert!(
+                crate::prebuild_v2::submission_read_requires_cross_queue_sync(
+                    base + 0x1_0000,
+                    len as u64
+                ),
+                "RELAY=2 cross-queue check MUST retain hazard for uncompleted Sub 20 (R3-2)"
+            );
+            assert!(
+                crate::prebuild_v2::submission_write_has_reader_hazard(base + 0x2_0000, len as u64),
+                "Wait(F, 1) after retired Signal(F, 1) MUST NOT clear future Sub 20 WAR hazard (R3-2)"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub20);
+        crate::prebuild_v2::on_fence_released(f_retired);
+        crate::prebuild_v2::on_shadow_retired(w1.id());
+        crate::prebuild_v2::on_shadow_retired(w2.id());
+    }
+
+    // Case B (R3-2b): Multi-producer shared fence: COPY Signal(F, 1) Sub 30 +
+    // COMPUTE Signal(F, 2) Sub 40 -> DIRECT Wait(F, 1) is ambiguous (either
+    // producer could satisfy >= 1 out of order) and MUST retain BOTH hazards!
+    {
+        let w_copy = mk(0x3_0000);
+        let w_comp = mk(0x4_0000);
+        let f_shared = 0xFA02_0002u64;
+        crate::prebuild_v2::on_fence_created(f_shared, 0);
+        let sub30 = 910_000_030u64;
+        let sub40 = 910_000_040u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(3);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_copy,
+                base + 0x3_0000,
+                len as u64,
+                sub30,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal_at(3, f_shared, 1, sub30);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_comp,
+                base + 0x4_0000,
+                len as u64,
+                sub40,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal_at(2, f_shared, 2, sub40);
+
+        crate::prebuild_v2::note_queue_wait(0, f_shared, 1);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x4_0000,
+                    len as u64,
+                    &w_comp
+                ),
+                "multi-producer Wait(F, 1) MUST NOT falsely sync COMPUTE Sub 40 (R3-2)"
+            );
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x3_0000,
+                    len as u64,
+                    &w_copy
+                ),
+                "ambiguous multi-producer Wait(F, 1) must conservatively retain COPY Sub 30 hazard (R3-2)"
+            );
+        }
+        // Unambiguous Wait(F, 2) only matches COMPUTE (sole live producer with v >= 2):
+        crate::prebuild_v2::note_queue_wait(0, f_shared, 2);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                !crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x4_0000,
+                    len as u64,
+                    &w_comp
+                ),
+                "unambiguous Wait(F, 2) must sync COMPUTE Sub 40"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub40);
+        crate::prebuild_v2::on_fence_released(f_shared);
+        crate::prebuild_v2::on_shadow_retired(w_copy.id());
+        crate::prebuild_v2::on_shadow_retired(w_comp.id());
+    }
+
+    // Helper invoking COM IUnknown::Release (vtable slot 2) on a live Victory COM object.
+    let com_release = |obj: crate::object::This| -> u32 {
+        // SAFETY: `obj` is a live Victory COM object created via `queue::create`/`fence::create`.
+        unsafe {
+            let vtbl = *(obj.cast::<*const *const ()>());
+            let rel: extern "system" fn(crate::object::This) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            rel(obj)
+        }
+    };
+
+    // Case C (R3-2c): Real `fence::create(..., initial = 5, ...)` AND real CPU
+    // `fence::signal(fence, 10)` -> Wait(F, 5) and Wait(F, 10) MUST NOT sync GPU Sub 50!
+    {
+        let w_cpu = mk(0x5_0000);
+        let mut f_cpu: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                5, // non-zero initial value!
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut f_cpu,
+            ),
+            crate::object::S_OK
+        );
+        let f_cpu_id = crate::fence::test_fence_id(f_cpu);
+        assert_ne!(f_cpu_id, 0);
+        let sub50 = 910_000_050u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_cpu,
+                base + 0x5_0000,
+                len as u64,
+                sub50,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu_id, 5, sub50);
+        crate::prebuild_v2::note_queue_wait(0, f_cpu_id, 5);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x5_0000,
+                    len as u64,
+                    &w_cpu
+                ),
+                "non-zero initial fence value 5 makes Wait(F, 5) ambiguous; MUST retain Sub 50 hazard (R3-2)"
+            );
+        }
+        // Real CPU ID3D12Fence::Signal(10) + GPU Signal(F, 10) & Signal(F, 12):
+        assert_eq!(crate::fence::signal(f_cpu, 10), crate::object::S_OK);
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu_id, 10, sub50);
+        crate::prebuild_v2::note_queue_signal_at(2, f_cpu_id, 12, sub50);
+        crate::prebuild_v2::note_queue_wait(0, f_cpu_id, 10);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x5_0000,
+                    len as u64,
+                    &w_cpu
+                ),
+                "CPU Fence::Signal(10) makes Wait(F, 10) provenance ambiguous; MUST retain Sub 50 hazard (R3-2)"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub50);
+        assert_eq!(com_release(f_cpu), 0);
+        assert!(!crate::prebuild_v2::test_has_fence_provenance(f_cpu_id));
+        crate::prebuild_v2::on_shadow_retired(w_cpu.id());
+    }
+
+    // Case D: Repeated fence value Signal(F, 1) at Sub 60 AND Sub 65 on same
+    // producer -> Wait(F, 1) syncs ONLY at most Sub 60, keeping Sub 65 hazardous!
+    {
+        let w_rep1 = mk(0x6_0000);
+        let w_rep2 = mk(0x7_0000);
+        let f_rep = 0xFA04_0004u64;
+        crate::prebuild_v2::on_fence_created(f_rep, 0);
+        let sub60 = 910_000_060u64;
+        let sub65 = 910_000_065u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(2);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_rep1,
+                base + 0x6_0000,
+                len as u64,
+                sub60,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_rep2,
+                base + 0x7_0000,
+                len as u64,
+                sub65,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        crate::prebuild_v2::note_queue_signal_at(2, f_rep, 1, sub60);
+        crate::prebuild_v2::note_queue_signal_at(2, f_rep, 1, sub65);
+        crate::prebuild_v2::note_queue_wait(0, f_rep, 1);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(0);
+            assert!(
+                !crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x6_0000,
+                    len as u64,
+                    &w_rep1
+                ),
+                "Wait(F, 1) must sync earliest repeated Signal(F, 1) Sub 60"
+            );
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x7_0000,
+                    len as u64,
+                    &w_rep2
+                ),
+                "Wait(F, 1) MUST NOT falsely sync later repeated Signal(F, 1) Sub 65 (R3-2)"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub65);
+        crate::prebuild_v2::on_fence_released(f_rep);
+        crate::prebuild_v2::on_shadow_retired(w_rep1.id());
+        crate::prebuild_v2::on_shadow_retired(w_rep2.id());
+    }
+
+    // Case E: Two distinct guest queues of the SAME D3D12 type (two DIRECT queues)
+    // created via `queue::create` MUST receive distinct queue identities, isolate
+    // `LAST_SUBMISSION_BY_QUEUE`, and retain cross-queue hazards until waited!
+    {
+        let desc = crate::queue::QueueDesc {
+            kind: 0, // D3D12_COMMAND_LIST_TYPE_DIRECT
+            priority: 0,
+            flags: 0,
+            nodes: 1,
+        };
+        let mut q1: crate::object::This = std::ptr::null();
+        let mut q2: crate::object::This = std::ptr::null();
+        let mut fence: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::queue::create(
+                std::ptr::null(),
+                &desc,
+                &crate::queue::QUEUE_IIDS[0],
+                &mut q1,
+            ),
+            crate::object::S_OK
+        );
+        assert_eq!(
+            crate::queue::create(
+                std::ptr::null(),
+                &desc,
+                &crate::queue::QUEUE_IIDS[0],
+                &mut q2,
+            ),
+            crate::object::S_OK
+        );
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            crate::object::S_OK
+        );
+        let id1 = crate::queue::test_queue_id(q1 as usize);
+        let id2 = crate::queue::test_queue_id(q2 as usize);
+        let fid = crate::fence::test_fence_id(fence);
+        assert!(id1 >= 16 && id2 >= 16 && id1 != id2, "two DIRECT queues must get distinct IDs: {id1} vs {id2}");
+        assert_ne!(fid, 0);
+
+        let w_q1 = mk(0x8_0000);
+        let sub70 = 910_000_070u64;
+        let sub75 = 910_000_075u64;
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(id1);
+            crate::prebuild_v2::note_queue_submitted(sub70);
+            crate::prebuild_v2::record_submitted_gpu_write(
+                &w_q1,
+                base + 0x8_0000,
+                len as u64,
+                sub70,
+                victory_prebuild::WriteKind::ExactGpuCopy,
+            );
+        }
+        // Second DIRECT queue submits Sub 75 before Q1 signals -> Q1's Signal(F, 1)
+        // must still be attributed to Q1's own Sub 70!
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(id2);
+            crate::prebuild_v2::note_queue_submitted(sub75);
+        }
+        crate::prebuild_v2::note_queue_signal(id1, fid, 1);
+
+        // Before Wait, Q2 (same DIRECT type!) MUST see Q1's Sub 70 as an
+        // unsynchronized cross-queue hazard (including RELAY=2 check)!
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(id2);
+            assert!(
+                crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x8_0000,
+                    len as u64,
+                    &w_q1
+                ),
+                "two distinct DIRECT queues without fence Wait must report cross-queue hazard (R3-2)"
+            );
+            assert!(
+                crate::prebuild_v2::submission_read_requires_cross_queue_sync(
+                    base + 0x8_0000,
+                    len as u64
+                ),
+                "RELAY=2 cross-queue check must separate distinct DIRECT queues (R3-2)"
+            );
+        }
+        // After Q2 executes Wait(F, 1), Q1 Sub 70 is synchronized on Q2!
+        crate::prebuild_v2::note_queue_wait(id2, fid, 1);
+        {
+            let _q = crate::prebuild_v2::enter_submit_queue(id2);
+            assert!(
+                !crate::prebuild_v2::submission_read_requires_sync(
+                    base + 0x8_0000,
+                    len as u64,
+                    &w_q1
+                ),
+                "after Wait(F, 1), Q2 must be synchronized with Q1 Sub 70 (R3-2)"
+            );
+        }
+        crate::prebuild_v2::on_fence_landed(sub75);
+        crate::prebuild_v2::on_shadow_retired(w_q1.id());
+        assert_eq!(com_release(fence), 0);
+        assert_eq!(com_release(q2), 0);
+        assert_eq!(com_release(q1), 0);
+    }
+}
+
+#[test]
+fn concurrent_replay_safe_rejects_uav_writes_before_early_returns_f09() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = super::host() else {
+        return;
+    };
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+
+    let list = host.new_list().expect("host list");
+    list.close();
+    assert!(
+        list.is_concurrent_replay_safe(),
+        "empty immutable list under V2 should be concurrent-replay safe"
+    );
+
+    // Exercise the REAL `Shadow::gpu_writes` early-return path (`self.place.is_some()`):
+    // build a genuine D3D12 placed buffer on WARP, wrap it in `Shadow::test_placed`,
+    // and verify `gpu_writes` leaves `deferred.copies` empty while STILL marking
+    // `has_gpu_uav_write == true` and disqualifying concurrent replay (F-09).
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: PAGE as u64,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: valid 64 KiB default buffer heap on live WARP device.
+    unsafe { host.device.CreateHeap(&heap_desc, &mut heap) }.expect("WARP placed heap");
+    let heap = heap.expect("WARP heap");
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: PAGE as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: valid 64 KiB placed UAV buffer inside `heap`.
+    unsafe {
+        host.device.CreatePlacedResource(
+            &heap,
+            0,
+            &buf_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    }
+    .expect("WARP placed buffer");
+    let buffer = buffer.expect("WARP placed buffer");
+    // SAFETY: live D3D12 buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let start = 0x5B00_0000_0000u64;
+    let placed_shadow = Shadow::test_placed(
+        crate::inplace::Placed {
+            buffer,
+            heap,
+            gpu,
+            bias: 0,
+        },
+        start,
+        PAGE as u64,
+    );
+
+    list.reset();
+    placed_shadow.gpu_writes(&list, start, PAGE as u64);
+    assert!(
+        list.deferred().copies.is_empty(),
+        "in-place Shadow::gpu_writes must hit the self.place.is_some() early return without pushing Step::GpuWrite"
+    );
+    list.close();
+    assert!(
+        !list.is_concurrent_replay_safe(),
+        "in-place Shadow::gpu_writes early return MUST disqualify concurrent replay (F-09)"
+    );
+
+    // Also verify reset clears the flag cleanly for subsequent immutable reuse.
+    list.reset();
+    list.close();
+    assert!(list.is_concurrent_replay_safe());
+}
+
+#[test]
+fn watch_range_planner_preserves_adjacent_virtualalloc_reservations_f13() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+
+    // Allocate a 64 KiB write-watched reservation `r1` and try to place a second
+    // distinct reservation `r2` (WITHOUT `MEM_WRITE_WATCH`) directly adjacent at
+    // `r1 + PAGE`.
+    // SAFETY: private 64 KiB test allocation.
+    let r1 = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            PAGE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        ) as usize
+    };
+    assert_ne!(r1, 0);
+    // Attempt an exact adjacent non-write-watched reservation at `r1 + PAGE`.
+    // SAFETY: hint address only; OS returns null if occupied.
+    let r2 = unsafe {
+        VirtualAlloc(
+            (r1 + PAGE) as *const _,
+            PAGE,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        ) as usize
+    };
+
+    // 1. Planner MUST keep touching 64 KiB ranges separate (`a == last.1`) while
+    //    coalescing strictly overlapping ranges inside `r1`, AND drop its lock
+    //    immediately into a caller-owned Vec (N-08).
+    let mut planned = Vec::new();
+    crate::prebuild_v2::plan_watch_ranges_into(
+        [
+            (r1, r1 + 4096 * 10),
+            (r1 + 4096 * 6, r1 + PAGE),
+            (r1 + PAGE, r1 + 2 * PAGE),
+        ],
+        &mut planned,
+    );
+    assert_eq!(
+        planned.as_slice(),
+        &[(r1, r1 + PAGE), (r1 + PAGE, r1 + 2 * PAGE)],
+        "WatchRangePlanner must merge strictly overlapping ranges inside r1 without merging across the r1|r2 64 KiB boundary (F-13)"
+    );
+
+    // 2. N-08 strictly overlapping cross-boundary poisoning regression:
+    //    Feed `S_valid = [r1, r1 + PAGE)` AND strictly overlapping cross-boundary
+    //    `S_cross = [r1 + PAGE/2, r1 + PAGE + PAGE/2)` crossing into `r2` (or
+    //    unmapped space). Win32 `AllocationBase` splitting MUST keep `[r1, r1 + PAGE)`
+    //    isolated from `r1 + PAGE..` so `GetWriteWatch` on `r1` is NEVER poisoned!
+    let mut cross_planned = Vec::new();
+    crate::prebuild_v2::plan_watch_ranges_into(
+        [
+            (r1, r1 + PAGE),
+            (r1 + PAGE / 2, r1 + PAGE + PAGE / 2),
+        ],
+        &mut cross_planned,
+    );
+    assert!(
+        cross_planned.len() >= 2,
+        "strictly overlapping cross-reservation span MUST split at Win32 AllocationBase boundary {:#x}: got {cross_planned:#x?} (N-08/R3-1/R4-1)",
+        r1 + PAGE
+    );
+    assert_eq!(
+        cross_planned[0],
+        (r1, r1 + PAGE),
+        "r1 write-watched span must coalesce within its own reservation and stop at Win32 AllocationBase boundary {:#x} (N-08/R3-1/R4-1)",
+        r1 + PAGE
+    );
+    assert_eq!(
+        cross_planned.last().unwrap().1,
+        r1 + PAGE + PAGE / 2,
+        "planned ranges must completely cover through end {:#x} (R4-1)",
+        r1 + PAGE + PAGE / 2
+    );
+    for &(a, b) in &cross_planned {
+        assert!(a < b, "planned range ({a:#x}, {b:#x}) must be non-empty (R4-1)");
+    }
+    for pair in cross_planned.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0 && pair[0].1 == pair[1].0,
+            "planned ranges must be strictly ascending, non-overlapping, and gap-free: {pair:#x?} in {cross_planned:#x?} (R3-1/R4-1)"
+        );
+    }
+    assert!(
+        cross_planned[1..]
+            .iter()
+            .all(|&(a, b)| a >= r1 + PAGE && b <= r1 + PAGE + PAGE / 2),
+        "tail spans must stay isolated past AllocationBase boundary {:#x}: {cross_planned:#x?} (N-08/R4-1)",
+        r1 + PAGE
+    );
+    if r2 != 0 {
+        assert_eq!(r2, r1 + PAGE);
+        assert_eq!(
+            cross_planned.as_slice(),
+            &[(r1, r1 + PAGE), (r1 + PAGE, r1 + PAGE + PAGE / 2)],
+            "when adjacent VirtualAlloc r2 succeeded at {:#x}, planner must emit exact 2-entry ascending split (N-08/R3-1/R4-1)",
+            r1 + PAGE
+        );
+    }
+
+    // 3. Prime baseline copy, write a byte into `r1`, pass `cross_planned` into
+    //    `watch::ask_once`, and verify `r1`'s dirty write is observed and clean
+    //    second poll copies 0 bytes (write-watch did NOT degrade or refuse).
+    let data = memory(PAGE);
+    let shadow = Shadow::unbacked(r1 as u64, data, PAGE as u64, false);
+    shadow.update(r1, PAGE);
+    // SAFETY: `r1` is a committed 64 KiB write-watched page.
+    unsafe { (r1 as *mut u8).write_volatile(0xA5) };
+    crate::watch::ask_once(&cross_planned);
+    let copied = shadow.update(r1, PAGE);
+    crate::watch::ask_once_end();
+    assert!(
+        copied > 0,
+        "dirty page in r1 must be copied without GetWriteWatch poisoning from S_cross (F-13/N-08)"
+    );
+    // SAFETY: `data` holds `PAGE` bytes refreshed from `r1`.
+    assert_eq!(
+        unsafe { *data },
+        0xA5,
+        "write-watch ask_once over AllocationBase-split ranges must succeed for r1 (N-08)"
+    );
+    crate::watch::ask_once(&cross_planned);
+    let clean_copied = shadow.update(r1, PAGE);
+    crate::watch::ask_once_end();
+    assert_eq!(
+        clean_copied, 0,
+        "clean second poll over r1 must stay write-watched and copy 0 bytes (F-13/N-08)"
+    );
+
+    // SAFETY: release private test allocations.
+    if r2 != 0 {
+        unsafe { VirtualFree(r2 as *mut _, 0, MEM_RELEASE) };
+    }
+    unsafe { VirtualFree(r1 as *mut _, 0, MEM_RELEASE) };
+}
+
+#[test]
+fn fold_unifies_close_time_prep_under_prebuild_v2_f11() {
+    let Some(host) = super::host() else {
+        return;
+    };
+    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+    assert!(
+        super::fold::on(),
+        "VICTORY_PREBUILD_V2=1 must activate unified close-time Fold so all 4 Host::submit passes share one summary (F-11)"
+    );
+    let len = PAGE;
+    let region = title(len, false);
+    let data = memory(len);
+    let shadow = Shadow::unbacked(region as u64, data, len as u64, false);
+    let list = host.new_list().expect("host list");
+    shadow.refresh(&list, region as u64, 4096);
+    shadow.refresh(&list, (region + 4096) as u64, 4096);
+    list.close();
+    assert!(
+        list.deferred().fold.is_some(),
+        "HostList::close() must populate unified Fold once under VICTORY_PREBUILD_V2=1 (F-11)"
+    );
+}

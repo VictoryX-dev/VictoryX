@@ -2672,10 +2672,12 @@ impl State {
             if v.address == 0 || v.size == 0 {
                 continue;
             }
-            let Some((shadow, _)) = list.draw_input(writer.as_ref(), v.address, u64::from(v.size), Kind::Vertex) else {
+            let Some((shadow, aliased)) = list.draw_input(&writer, v.address, u64::from(v.size), Kind::Vertex) else {
                 continue;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            if !aliased {
+                shadow.refresh(list, v.address, u64::from(v.size));
+            }
             #[cfg(feature = "diagnostics")]
             crate::host::staledraws::read(&shadow, v.address, u64::from(v.size), crate::host::staledraws::Kind::Vertex { slot: slot as u8, stride: v.stride });
             *view = D3D12_VERTEX_BUFFER_VIEW {
@@ -2692,10 +2694,12 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some((shadow, _)) = list.draw_input(writer.as_ref(), v.address, u64::from(v.size), Kind::Index) else {
+            let Some((shadow, aliased)) = list.draw_input(&writer, v.address, u64::from(v.size), Kind::Index) else {
                 return fail(Dropped::NoIndexBuffer);
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            if !aliased {
+                shadow.refresh(list, v.address, u64::from(v.size));
+            }
             #[cfg(feature = "diagnostics")]
             crate::host::staledraws::read(&shadow, v.address, u64::from(v.size), crate::host::staledraws::Kind::Index { format: v.format });
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -5974,12 +5978,12 @@ impl State {
         let len = u64::from(stride) * u64::from(max.max(1));
         use crate::host::draw_inputs::Kind;
         let writer = list.draw_input_writer(|| can_alias_inputs(p) && !crate::pipeline::is_builder(self.pipeline as This));
-        let Some((args, mut aliased)) = list.draw_input(writer.as_ref(), arguments, len, Kind::Argument) else {
+        let Some((args, mut aliased)) = list.draw_input(&writer, arguments, len, Kind::Argument) else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match list.draw_input(writer.as_ref(), at, 4, Kind::Count) {
+            Some(at) => match list.draw_input(&writer, at, 4, Kind::Count) {
                 Some((s, routed)) => {
                     aliased |= routed;
                     Some((s, at))

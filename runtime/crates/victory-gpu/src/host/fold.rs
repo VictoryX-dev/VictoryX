@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// has no fold and is walked, one closed while it was on keeps a fold that
 /// is not looked at while it is off.
 pub(super) fn on() -> bool {
-    crate::asked!("VICTORY_LIST_FOLD")
+    crate::asked!("VICTORY_LIST_FOLD") || crate::prebuild_v2::on()
 }
 
 /// Since the last line ([`take`]): lists folded at their close, their

@@ -10,7 +10,7 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 
-const QUEUE_IIDS: [Iid; 4] = [
+pub(crate) const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
         0x5d7e,
@@ -25,10 +25,10 @@ const QUEUE_IIDS: [Iid; 4] = [
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QueueDesc {
-    kind: u32,
-    priority: i32,
-    flags: u32,
-    nodes: u32,
+    pub(crate) kind: u32,
+    pub(crate) priority: i32,
+    pub(crate) flags: u32,
+    pub(crate) nodes: u32,
 }
 
 /// The title reads the list type right after the header.
@@ -41,26 +41,148 @@ struct Queue {
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
     held: std::sync::Mutex<Vec<Held>>,
+    /// Strictly monotonic queue identity under `VICTORY_PREBUILD_V2=1`
+    /// (`0` when disabled so `Drop` takes zero locks, R4-2).
+    #[cfg(windows)]
+    v2_id: u32,
+    /// Set to `true` before pushing `this` onto [`WAITING`] so `Drop for Queue`
+    /// removes `this` under [`RELEASING`] before deallocation (zero extra locks
+    /// for queues that never enter [`WAITING`], R4-2).
+    #[cfg(windows)]
+    in_waiting: AtomicBool,
+    #[cfg(all(test, windows))]
+    drop_probe: DropProbe,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+#[cfg(all(test, windows))]
+#[derive(Default)]
+struct DropProbe(Option<Box<dyn FnOnce() + Send>>);
+
+#[cfg(all(test, windows))]
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let addr = std::ptr::from_ref(self) as usize;
+        // Remove from `WAITING` under `RELEASING` BEFORE Box deallocation so
+        // `release_held` can never observe or dereference a destroyed queue
+        // or a newly allocated queue reusing `addr` (R4-2).
+        if self.in_waiting.load(Ordering::Acquire) {
+            let _releasing = lock(&RELEASING);
+            lock(&WAITING).retain(|&q| q != addr);
+        }
+        // Clean up queue identity and provenance BEFORE deallocation so the
+        // allocator cannot recycle `addr` while stale entries exist, and
+        // delayed jobs carrying `v2_id` cannot republish metadata (R4-2).
+        if self.v2_id != 0 {
+            if let Some(ids) = QUEUE_IDENTITIES.get() {
+                let mut guard = ids.write().unwrap_or_else(|e| e.into_inner());
+                if guard.get(&addr).copied() == Some(self.v2_id) {
+                    guard.remove(&addr);
+                }
+            }
+            crate::prebuild_v2::on_queue_released(self.v2_id);
+        }
+    }
+}
+
+/// Maps live guest `ID3D12CommandQueue` addresses to globally unique monotonic
+/// queue identities (`>= 16`; `0`/`2`/`3` remain reserved for fallback/internal
+/// copy queues) so background submission threads distinguish multiple queues of
+/// the same D3D12 type without dereferencing guest queue pointers (N-04, R3-2, R4-2).
+#[cfg(windows)]
+static QUEUE_IDENTITIES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<usize, u32>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static NEXT_QUEUE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+
+#[cfg(windows)]
+pub(super) fn queue_id(addr: usize) -> u32 {
+    if !crate::prebuild_v2::on() || addr == 0 {
+        return 0;
+    }
+    let Some(ids) = QUEUE_IDENTITIES.get() else {
+        return 0;
+    };
+    ids.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&addr)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_queue_id(addr: usize) -> u32 {
+    queue_id(addr)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_queue_identities_contains(addr: usize) -> bool {
+    QUEUE_IDENTITIES.get().is_some_and(|ids| {
+        ids.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&addr)
+    })
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_waiting_contains(addr: usize) -> bool {
+    lock(&WAITING).contains(&addr)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_set_drop_probe(this: This, f: impl FnOnce() + Send + 'static) {
+    // SAFETY: caller holds exclusive access to live `Queue` prior to final `Release()`.
+    unsafe { (*this.cast_mut().cast::<Queue>()).drop_probe = DropProbe(Some(Box::new(f))) };
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_park_queue_in_waiting(this: This, fence: This, value: u64) {
+    let fid = crate::fence::fence_id(fence);
+    lock(&queue(this).held).push(Held::Wait(fence as usize, fid, value));
+    note_waiting(this);
+}
 
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence `(addr, v2_id, value)` to reach the value.
+    Wait(usize, u64, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
-    /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    /// A signal of the queue's `(fence_addr, v2_id, value)`, due after what it holds before it.
+    Signal(usize, u64, u64),
 }
 
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Serializes draining/clearing [`WAITING`] between [`release_held`] and
+/// `Drop for Queue` (R4-2).
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn note_waiting(this: This) {
+    queue(this).in_waiting.store(true, Ordering::Release);
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+    }
+}
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -162,8 +284,12 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
+        let _q = crate::prebuild_v2::on()
+            .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(this as usize)));
         host.execute_late(taken, order);
     } else if first > 0 {
+        let _q = crate::prebuild_v2::on()
+            .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(this as usize)));
         run_at_once(host, &lists[..first]);
     }
     if first < lists.len() {
@@ -186,10 +312,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        note_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -249,6 +372,8 @@ fn submit_split(this: This, lists: &[This]) {
         )
     });
     if cut > 0 {
+        let _q = crate::prebuild_v2::on()
+            .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(this as usize)));
         run_at_once(host, &lists[..cut]);
     }
     if cut < lists.len() {
@@ -277,10 +402,7 @@ fn submit_split(this: This, lists: &[This]) {
             from = to;
         }
         lock(&queue(this).held).extend(pieces);
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        note_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
@@ -314,8 +436,6 @@ pub(crate) fn release_held(all: bool) {
         behind::wake();
         return;
     }
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -325,13 +445,17 @@ pub(crate) fn release_held(all: bool) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
-            let held = unsafe { &(*(q as *const Queue)).held };
+            // SAFETY: `RELEASING` serializes `release_held` against `Drop for Queue`,
+            // which removes `q` from `WAITING` strictly before Box deallocation (R4-2).
+            let (held, qid) = unsafe {
+                let queue_ref = &*(q as *const Queue);
+                (&queue_ref.held, queue_ref.v2_id)
+            };
             let mut held = lock(held);
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
+                    Some(&Held::Wait(fence, _, value))
                         if !all && crate::fence::completed(fence as This) < value =>
                     {
                         break;
@@ -340,7 +464,11 @@ pub(crate) fn release_held(all: bool) {
                     Some(_) => {}
                 }
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(_, fid, value) => {
+                        if !all && fid != 0 {
+                            crate::prebuild_v2::note_queue_wait(qid, fid, value);
+                        }
+                    }
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -378,6 +506,8 @@ pub(crate) fn release_held(all: bool) {
                             }
                         }
                         if let Some(host) = crate::host::host() {
+                            let _q = crate::prebuild_v2::on()
+                                .then(|| crate::prebuild_v2::enter_submit_queue(qid));
                             if crate::host::late() {
                                 // The host keeps these uses until they land.
                                 host.execute_late(lists, order);
@@ -398,7 +528,10 @@ pub(crate) fn release_held(all: bool) {
                     }
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
-                    Held::Signal(fence, value) => {
+                    Held::Signal(fence, fid, value) => {
+                        if fid != 0 {
+                            crate::prebuild_v2::note_queue_signal(qid, fid, value);
+                        }
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
@@ -530,7 +663,23 @@ pub(crate) extern "system" fn create(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    // Validate requested interface and output pointer BEFORE allocating
+    // `v2_id`, registering in `QUEUE_IDENTITIES`, or constructing `Box<Queue>` (R4-2).
+    if !object::is(iid, &QUEUE_IIDS) {
+        return object::answer(QUEUE, iid, None, out);
+    }
+    if out.is_null() {
+        return object::S_FALSE;
+    }
     tracing::debug!(?desc, "command queue");
+    #[cfg(windows)]
+    let v2_id = if crate::prebuild_v2::on() {
+        let id = NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(id >= 16, "queue v2_id overflowed u32");
+        id
+    } else {
+        0
+    };
     let queue = Box::new(Queue {
         object: if crate::device::newer() {
             Object::new(&NEWER_FUNCTIONS)
@@ -541,7 +690,23 @@ pub(crate) extern "system" fn create(
         desc,
         #[cfg(windows)]
         held: Default::default(),
+        #[cfg(windows)]
+        v2_id,
+        #[cfg(windows)]
+        in_waiting: AtomicBool::new(false),
+        #[cfg(all(test, windows))]
+        drop_probe: DropProbe::default(),
     });
+    #[cfg(windows)]
+    if v2_id != 0 {
+        let addr = std::ptr::from_ref::<Queue>(&queue) as usize;
+        QUEUE_IDENTITIES
+            .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(addr, v2_id);
+        crate::prebuild_v2::on_queue_created(v2_id);
+    }
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
 
@@ -592,12 +757,7 @@ extern "system" fn release(this: This) -> u32 {
     // whether this one is the last is known only after it.
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::late_refresh::queue_releasing();
-    let left = object::release_boxed::<Queue>(this);
-    #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
-    }
-    left
+    object::release_boxed::<Queue>(this)
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -644,10 +804,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                     tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
                 }
                 lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
+                note_waiting(this);
             }
         }
         let kept = hold(this, || {
@@ -672,7 +829,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        run_at_once(host, lists);
+        {
+            let _q = crate::prebuild_v2::on()
+                .then(|| crate::prebuild_v2::enter_submit_queue(queue_id(this as usize)));
+            run_at_once(host, lists);
+        }
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
         release_held(false);
@@ -776,10 +937,17 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         behind::signal(this, fence, value);
         return S_OK;
     }
+    #[cfg(windows)]
+    let fid = crate::fence::fence_id(fence);
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(fence as usize, fid, value)) {
         return S_OK;
+    }
+    #[cfg(windows)]
+    if fid != 0 {
+        let qid = queue_id(this as usize);
+        crate::prebuild_v2::note_queue_signal(qid, fid, value);
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
@@ -788,7 +956,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     let _ = this;
-    crate::fence::signal(fence, value)
+    crate::fence::signal_from_queue(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
@@ -818,14 +986,18 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             behind::wait(this, fence, value);
             return S_OK;
         }
+        let fid = crate::fence::fence_id(fence);
         let behind = {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(fence as usize, fid, value));
             }
             behind
         };
+        if !behind && fid != 0 {
+            crate::prebuild_v2::note_queue_wait(queue_id(this as usize), fid, value);
+        }
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -839,12 +1011,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind && waits() {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            note_waiting(this);
             // The fence may have got there meanwhile.
             release_held(false);
         }
@@ -1958,6 +2125,238 @@ mod tests {
         assert_eq!(send_classes(), [crate::late_refresh::Class::LateSameQueue]);
         #[cfg(feature = "diagnostics")]
         sends_apart(dst, len);
+    }
+
+    #[test]
+    fn behind_signal_and_wait_do_not_dereference_synthetic_queue_id_n04() {
+        const SYNTHETIC_QUEUE: usize = 0x777;
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence
+            ),
+            S_OK
+        );
+        assert_eq!(crate::fence::signal(fence, 2), S_OK);
+        // Must not dereference `SYNTHETIC_QUEUE` when VICTORY_PREBUILD_V2=0 (legacy path).
+        behind::wait(SYNTHETIC_QUEUE as This, fence, 1);
+        behind::signal(SYNTHETIC_QUEUE as This, fence, 2);
+        // Must also use safe `queue_kind` lookup when VICTORY_PREBUILD_V2=1.
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        behind::wait(SYNTHETIC_QUEUE as This, fence, 2);
+        behind::signal(SYNTHETIC_QUEUE as This, fence, 3);
+        assert!(crate::fence::completed(fence) >= 2);
+    }
+
+    /// R4-2 (part 1): `Drop for Queue` and `Drop for Fence` MUST clean up
+    /// `WAITING`, `QUEUE_IDENTITIES`, and `PROVENANCE` (`last_submissions` /
+    /// `fences` + live signal entries) strictly BEFORE `Box` deallocation,
+    /// queued operations carrying stale monotonic IDs MUST NOT republish
+    /// metadata for destroyed objects, `Job::take_along` rejects mismatched
+    /// queue IDs, and `VICTORY_PREBUILD_V2=0` performs zero registry inserts.
+    #[cfg(windows)]
+    #[test]
+    fn queue_and_fence_drop_cleans_registries_before_dealloc_and_blocks_republish_r4_2() {
+        let release_com = |obj: This| -> u32 { slot::<extern "system" fn(This) -> u32>(obj, 0x10)(obj) };
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 1,
+        };
+
+        // --- 1. VICTORY_PREBUILD_V2=0 parity: probes & normal create/release add 0 entries ---
+        {
+            let _off = crate::prebuild_v2::ScopedPrebuildV2::disable();
+            let bad_iid = [0xFFu8; 16];
+            let mut out = 0x1usize as This;
+            assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], std::ptr::null_mut()), crate::object::S_FALSE);
+            assert_eq!(create(std::ptr::null(), &desc, &bad_iid, &mut out), crate::object::E_NOINTERFACE);
+            assert!(out.is_null());
+            assert_eq!(crate::fence::create(std::ptr::null(), 5, 0, &crate::fence::FENCE_IIDS[0], std::ptr::null_mut()), crate::object::S_FALSE);
+            assert_eq!(crate::fence::create(std::ptr::null(), 5, 0, &bad_iid, &mut out), crate::object::E_NOINTERFACE);
+            assert!(out.is_null());
+
+            let (mut q, mut f) = (std::ptr::null(), std::ptr::null());
+            assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            assert_eq!(crate::fence::create(std::ptr::null(), 5, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+            assert!(!test_queue_identities_contains(q as usize));
+            assert_eq!(release_com(q), 0);
+            assert_eq!(release_com(f), 0);
+        }
+
+        // --- 2. VICTORY_PREBUILD_V2=1: DropProbe fires strictly AFTER Drop::drop()
+        // and BEFORE Box::dealloc! Verify ALL cleanups already finished inside DropProbe! ---
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        let (mut q, mut f_target, mut f_surviving) =
+            (std::ptr::null(), std::ptr::null(), std::ptr::null());
+        assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        assert_eq!(crate::fence::create(std::ptr::null(), 5, 0, &crate::fence::FENCE_IIDS[0], &mut f_target), S_OK);
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f_surviving), S_OK);
+
+        let q_addr = q as usize;
+        let qid = test_queue_id(q_addr);
+        let fid_target = crate::fence::test_fence_id(f_target);
+        let fid_surviving = crate::fence::test_fence_id(f_surviving);
+        assert!(qid >= 16 && fid_target != 0 && fid_surviving != 0);
+        assert!(test_queue_identities_contains(q_addr));
+        assert!(crate::prebuild_v2::test_has_queue_submission(qid));
+        assert!(crate::prebuild_v2::test_has_fence_provenance(fid_target));
+
+        // Populate `LAST_SUBMISSION`, `fences[fid_target].live`, `fences[fid_surviving].live`, and `WAITING`.
+        {
+            let _scope = crate::prebuild_v2::enter_submit_queue(qid);
+            crate::prebuild_v2::note_queue_submitted(880_000_001);
+        }
+        crate::prebuild_v2::note_queue_signal(qid, fid_target, 6);
+        crate::prebuild_v2::note_queue_signal(qid, fid_surviving, 1);
+        assert_eq!(crate::prebuild_v2::test_fence_live_signal_count(fid_target), 1);
+        assert_eq!(crate::prebuild_v2::test_fence_live_signal_count(fid_surviving), 1);
+        test_park_queue_in_waiting(q, f_surviving, u64::MAX);
+        assert!(test_waiting_contains(q_addr));
+
+        let q_cleaned_before_dealloc = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f_cleaned_before_dealloc = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let q_flag = std::sync::Arc::clone(&q_cleaned_before_dealloc);
+        let f_flag = std::sync::Arc::clone(&f_cleaned_before_dealloc);
+
+        test_set_drop_probe(q, move || {
+            // Runs AFTER `impl Drop for Queue` and BEFORE `Box::dealloc(q)`!
+            let ok = !test_waiting_contains(q_addr)
+                && !test_queue_identities_contains(q_addr)
+                && !crate::prebuild_v2::test_has_queue_submission(qid)
+                && crate::prebuild_v2::test_fence_live_signal_count(fid_surviving) == 0;
+            q_flag.store(ok, Ordering::Release);
+        });
+        crate::fence::test_set_drop_probe(f_target, move || {
+            // Runs AFTER `impl Drop for Fence` and BEFORE `Box::dealloc(f_target)`!
+            let ok = !crate::prebuild_v2::test_has_fence_provenance(fid_target);
+            f_flag.store(ok, Ordering::Release);
+        });
+
+        assert_eq!(release_com(q), 0);
+        assert!(
+            q_cleaned_before_dealloc.load(Ordering::Acquire),
+            "Drop for Queue MUST clear WAITING, QUEUE_IDENTITIES, and PROVENANCE before Box deallocation (R4-2)"
+        );
+        assert_eq!(release_com(f_target), 0);
+        assert!(
+            f_cleaned_before_dealloc.load(Ordering::Acquire),
+            "Drop for Fence MUST clear PROVENANCE strictly before Box deallocation (R4-2)"
+        );
+
+        // --- 3. Simulated delayed queued operations MUST NOT republish destroyed qid/fid ---
+        {
+            let _scope = crate::prebuild_v2::enter_submit_queue(qid);
+            crate::prebuild_v2::note_queue_submitted(880_000_099);
+        }
+        crate::prebuild_v2::note_queue_signal(qid, fid_target, 9);
+        crate::prebuild_v2::note_queue_signal_at(qid, fid_target, 10, 880_000_099);
+        crate::prebuild_v2::note_cpu_fence_signal(fid_target, 11);
+        crate::prebuild_v2::note_queue_wait(qid, fid_target, 9);
+        // Even signaling a still-live fence from dead `qid` must never insert dead `qid` into `live`!
+        crate::prebuild_v2::note_queue_signal_at(qid, fid_surviving, 2, 880_000_099);
+        assert!(!crate::prebuild_v2::test_has_queue_submission(qid));
+        assert!(!crate::prebuild_v2::test_has_fence_provenance(fid_target));
+        assert_eq!(crate::prebuild_v2::test_fence_live_signal_count(fid_surviving), 0);
+
+        // --- 4. `Job::take_along` must reject coalescing mismatched queue IDs on recycled pointers ---
+        behind::test_take_along_rejects_mismatched_queue_ids();
+
+        assert_eq!(release_com(f_surviving), 0);
+        assert!(!crate::prebuild_v2::test_has_fence_provenance(fid_surviving));
+    }
+
+    /// R4-2 (part 2): Multi-threaded allocation/release address-recycling stress
+    /// test verifying every `Queue` and `Fence` cleans up pre-deallocation and
+    /// delayed stale IDs never corrupt live objects reusing the same heap address.
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_queue_and_fence_create_release_preserves_live_registries_r4_2() {
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+                    let release_com =
+                        |obj: This| -> u32 { slot::<extern "system" fn(This) -> u32>(obj, 0x10)(obj) };
+                    let desc = QueueDesc {
+                        kind: 0,
+                        priority: 0,
+                        flags: 0,
+                        nodes: 1,
+                    };
+                    for i in 0..400u64 {
+                        let (mut q, mut f) = (std::ptr::null(), std::ptr::null());
+                        assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+                        assert_eq!(
+                            crate::fence::create(
+                                std::ptr::null(),
+                                3,
+                                0,
+                                &crate::fence::FENCE_IIDS[0],
+                                &mut f
+                            ),
+                            S_OK
+                        );
+                        let q_addr = q as usize;
+                        let qid = test_queue_id(q_addr);
+                        let fid = crate::fence::test_fence_id(f);
+                        assert!(qid >= 16 && fid != 0);
+                        assert!(test_queue_identities_contains(q_addr));
+                        assert!(crate::prebuild_v2::test_has_queue_submission(qid));
+                        assert!(crate::prebuild_v2::test_has_fence_provenance(fid));
+
+                        {
+                            let _scope = crate::prebuild_v2::enter_submit_queue(qid);
+                            crate::prebuild_v2::note_queue_submitted(890_000_000 + i);
+                        }
+                        crate::prebuild_v2::note_queue_signal(qid, fid, 4 + i);
+                        test_park_queue_in_waiting(q, f, u64::MAX);
+
+                        let q_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let f_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let q_done_c = std::sync::Arc::clone(&q_done);
+                        let f_done_c = std::sync::Arc::clone(&f_done);
+                        test_set_drop_probe(q, move || {
+                            q_done_c.store(
+                                !test_waiting_contains(q_addr)
+                                    && !test_queue_identities_contains(q_addr)
+                                    && !crate::prebuild_v2::test_has_queue_submission(qid),
+                                Ordering::Release,
+                            );
+                        });
+                        crate::fence::test_set_drop_probe(f, move || {
+                            f_done_c.store(
+                                !crate::prebuild_v2::test_has_fence_provenance(fid),
+                                Ordering::Release,
+                            );
+                        });
+
+                        if i % 8 == 0 {
+                            release_held(false);
+                        }
+                        assert_eq!(release_com(q), 0);
+                        assert!(q_done.load(Ordering::Acquire));
+                        assert_eq!(release_com(f), 0);
+                        assert!(f_done.load(Ordering::Acquire));
+
+                        // Fire delayed ops with destroyed IDs on every iteration while
+                        // sibling threads allocate/recycle at overlapping addresses!
+                        crate::prebuild_v2::note_queue_signal_at(qid, fid, 99, 890_000_001 + i);
+                        crate::prebuild_v2::note_cpu_fence_signal(fid, 100);
+                        assert!(!crate::prebuild_v2::test_has_queue_submission(qid));
+                        assert!(!crate::prebuild_v2::test_has_fence_provenance(fid));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("concurrent queue/fence stress thread panicked");
+        }
     }
 }
 

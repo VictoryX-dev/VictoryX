@@ -7,14 +7,14 @@
     # others are checked and their counts reported, without failing, until they
     # are formatted (one formatting commit per package, kept apart from other
     # changes so open branches can rebase).
-    FmtGated = @('victory-pe', 'victory-pipeline', 'victory-game', 'xtask')
+    FmtGated = @('victory-pe', 'victory-pipeline', 'victory-prebuild', 'victory-game', 'xtask')
 
     # `cargo clippy --all-targets -- -D warnings`, default and all features,
     # fails the build for these runtime packages (clean on the source revision).
     # victory-core, victory-shader, victory-gpu, victory-hle and the launcher
     # still have warnings: listed in the log, not gated, no lint is allowed
     # wholesale to make them pass.
-    ClippyGated = @('victory-pe', 'victory-loader', 'victory-formats', 'victory-pipeline', 'victory-game', 'victory', 'xtask')
+    ClippyGated = @('victory-pe', 'victory-loader', 'victory-formats', 'victory-pipeline', 'victory-prebuild', 'victory-game', 'victory', 'xtask')
 
     # Tests skipped by exact name. Kind:
     #   flaky          passes and fails on the same tree (order, timing, load)

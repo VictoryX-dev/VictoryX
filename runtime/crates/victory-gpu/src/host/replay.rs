@@ -37,12 +37,19 @@ pub(super) fn execute_repeated(
 /// Wait only for reuse of that recording, before any submission-time
 /// writes. No mapping lease has been acquired yet.
 pub(super) fn prepare(host: &Host, submitted: &mut u64, runs: &[&HostList]) {
-    let previous = runs
-        .iter()
-        .map(|list| list.last_late.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    if previous > landed_through() {
+    let landed = landed_through();
+    let mut previous = 0u64;
+    for list in runs {
+        let last = list.last_late.load(Ordering::Relaxed);
+        if list.is_concurrent_replay_safe() {
+            if last > landed {
+                crate::prebuild_v2::note_concurrent_replay();
+            }
+            continue;
+        }
+        previous = previous.max(last);
+    }
+    if previous > landed {
         #[cfg(test)]
         WAITING_FOR_REPLAY.fetch_add(1, Ordering::Release);
         if relay() {

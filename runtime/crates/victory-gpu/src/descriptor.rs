@@ -2005,6 +2005,12 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    if !object::is(iid, &HEAP_IIDS) {
+        return object::answer(DESCRIPTOR_HEAP, iid, None, out);
+    }
+    if out.is_null() {
+        return object::S_FALSE;
+    }
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2033,6 +2039,22 @@ pub(crate) extern "system" fn create_heap(
     #[cfg(not(windows))]
     let _ = visible;
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_probe_create_heap(bad_iid: bool, null_out: bool) -> (HRESULT, This) {
+    let desc = HeapDesc {
+        kind: VIEWS_KIND,
+        count: 16,
+        flags: SHADER_VISIBLE,
+        nodes: 0,
+    };
+    let bad = [0xFFu8; 16];
+    let iid = if bad_iid { &bad } else { &HEAP_IIDS[0] };
+    let mut out = 0x1usize as This;
+    let out_ptr = if null_out { std::ptr::null_mut() } else { &mut out };
+    let hr = create_heap(std::ptr::null(), &desc, iid, out_ptr);
+    (hr, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

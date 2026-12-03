@@ -74,6 +74,7 @@ const READ: &[&str] = &[
     "VICTORY_MAP_THREADS",
     "VICTORY_MERGE_REFRESHES",
     "VICTORY_METER_THREAD",
+    "VICTORY_NO_CACHE_ZEROS",
     "VICTORY_OPEN_ONE_VIEW",
     "VICTORY_PAGE_MAP_ORDER",
     "VICTORY_PARTIAL_NOTICE",
@@ -434,18 +435,21 @@ mod tests {
             "VICTORY_RETIRE_BY_OWNER",
             "VICTORY_UAV_TWINS",
             "VICTORY_PORT_GUARD",
+            "VICTORY_NO_CACHE_ZEROS",
         ] {
             assert!(read(switch), "{switch}");
         }
+        // Startup-only switches must NOT be in `READ` (live A/B toggling is unsafe).
+        assert!(!read("VICTORY_PREBUILD_V2"));
         // (A variable that is read once at the start, and a misspelt one.)
         assert!(!read("VICTORY_WINDOW_KB"));
         assert!(!read("VICTORY_SWEEP_SLICE"));
         assert!(!read(""));
-        // No name twice.
+        // Strictly sorted and no name twice.
         let mut names = READ.to_vec();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), READ.len());
+        assert_eq!(names.as_slice(), READ);
     }
 
     #[test]

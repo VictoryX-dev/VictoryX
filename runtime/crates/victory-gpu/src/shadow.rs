@@ -3213,6 +3213,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        crate::prebuild_v2::on_shadow_retired(self.id);
         if let Some((heap, _)) = &self.place {
             // The retirement audit: the heap goes with this, its last
             // holder, under a buffer something else still holds (F4b).
@@ -4160,7 +4161,14 @@ pub(crate) fn let_go_idle() {
     // free (or commit headroom), the section locks asking, the window
     // budget past calm, or the shared memory past its line.
     SWEEP_IDLE_MS.store(idle_ms, Ordering::Relaxed);
-    spares_tick(idle_ms <= 2_000 || keep != u64::MAX || shared_past, idle_ms);
+    let pressured = idle_ms <= 2_000 || keep != u64::MAX || shared_past;
+    spares_tick(pressured, idle_ms);
+    if crate::prebuild_v2::on() {
+        // Evict eligible idle closed recordings BEFORE checking
+        // `Arc::strong_count(s) == 1` below so released `RootSlots` windows can
+        // be reclaimed in this same sweep (F-10, N-02).
+        crate::list::sweep_idle_recordings(crate::frame::current(), pressured, false);
+    }
     let gone = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -4265,6 +4273,7 @@ pub(crate) fn let_go_idle() {
     }
     for (shadow, early) in gone {
         placed_left(&shadow);
+        crate::prebuild_v2::on_shadow_retired(shadow.id);
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // One the pass over a heap's views kept no hold of, and nothing
@@ -4609,6 +4618,11 @@ impl Shadow {
         shadow
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_placed(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Self> {
+        Arc::new(Self::placed(placed, start, len, false))
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -4691,7 +4705,30 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        list.invalidate_draw_inputs();
+        self.gpu_writes_inner(list, address, len, true);
+    }
+
+    /// Exact full-range GPU copy variant (`place_copy` / `RequiresSync` merge):
+    /// records the GPU write and disables concurrent replay (F-09), while
+    /// preserving earlier disjoint exact copies inside the list's V2 tracker.
+    pub(crate) fn gpu_writes_exact_copy(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_inner(list, address, len, false);
+    }
+
+    fn gpu_writes_inner(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        invalidate_exact: bool,
+    ) {
+        // Record GPU write capability BEFORE `self.place.is_some()` and
+        // `self.card_keeps()` early returns so concurrent replay safety (F-09)
+        // never misclassifies in-place or `VICTORY_WC_NO_BACK` UAV dispatches.
+        list.note_gpu_uav_write();
+        if invalidate_exact {
+            list.invalidate_draw_inputs();
+        }
         // Counted first: an indirect batch open over dispatches asks whether
         // any shader was recorded to write its arguments since
         // ([`Shadow::write_asks`]), in place and kept on the card too.
@@ -5725,13 +5762,61 @@ impl Shadow {
             tracing::warn!("VICTORY_WINDOWS_ORDERED: a submission's sends had no memory; its windows' bytes were written directly");
         });
         let data = self.data.load(Ordering::Acquire);
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
         for &(a, b) in ranges.iter().filter(|r| r.0 < r.1 && r.1 <= self.len as usize) {
             ORDERED[6].fetch_add(1, Ordering::Relaxed);
             ORDERED[7].fetch_add((b - a) as u64, Ordering::Relaxed);
             // SAFETY: inside the window's mapping; title memory that is
-            // not there reads as zeros.
-            crate::host::copy_mapped(unsafe { data.add(a) }, (self.start as usize + a) as *const u8, b - a, false);
+            // not there reads as zeros (or preserves existing bytes under
+            // `VICTORY_NO_CACHE_ZEROS=1`).
+            let dst = unsafe { data.add(a) };
+            let src = (self.start as usize + a) as *const u8;
+            if no_cache_zeros {
+                if crate::host::copy_mapped_preserving_from(dst, src, dst.cast_const(), b - a) {
+                    crate::prebuild_v2::note_transient_zero();
+                    self.mark_pages_stale(self.start as usize + a, self.start as usize + b);
+                }
+            } else {
+                crate::host::copy_mapped(dst, src, b - a, false);
+            }
         }
+    }
+
+    /// Invalidates both per-page freshness stamps and cached whole-range
+    /// freshness entries covering guest byte interval `[from, to)`.
+    pub(crate) fn mark_pages_stale(&self, from: usize, to: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return;
+        }
+        let base = start / PAGE;
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let copied = &mut *copied;
+        victory_prebuild::transient_zero::invalidate_copied_state(
+            &mut copied.pages,
+            &mut copied.ranges,
+            base,
+            PAGE,
+            from,
+            to,
+        );
+    }
+
+    /// Returns a readable pointer to this ordered window's previous host bytes
+    /// at `[offset, offset + len)` so deferred `send::take` reads can preserve
+    /// prior bytes in unmapped holes under `VICTORY_NO_CACHE_ZEROS=1`.
+    pub(crate) fn ordered_fallback_ptr(&self, offset: usize, len: usize) -> Option<*const u8> {
+        if !self.ordered() || offset.saturating_add(len) > self.len as usize {
+            return None;
+        }
+        let data = self.data.load(Ordering::Acquire);
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: `offset + len <= self.len` and `self.ordered()` windows own
+        // a persistently mapped host buffer of `self.len` bytes.
+        Some(unsafe { data.add(offset).cast_const() })
     }
 
     /// Whether the window's bytes go up in the order of the submissions
@@ -5844,8 +5929,18 @@ impl Shadow {
             crate::host::geomtrace::took(self, Some((from, to)));
         }
         // Kept for its stores: compared, not copied whole (`VICTORY_UAV_KEEP`).
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let before_zeros = if no_cache_zeros {
+            crate::host::thread_source_zero_count()
+        } else {
+            0
+        };
         if self.keeps_card_stores() {
-            return self.take(from, to, true);
+            let n = self.take(from, to, true);
+            if no_cache_zeros && crate::host::thread_source_zero_count() != before_zeros {
+                crate::prebuild_v2::note_transient_zero();
+            }
+            return n;
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -5853,6 +5948,9 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let traced = crate::late_refresh::before(self.read_here());
         self.copy(from, to);
+        if no_cache_zeros && crate::host::thread_source_zero_count() != before_zeros {
+            crate::prebuild_v2::note_transient_zero();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(before) = traced {
             crate::late_refresh::after(before, &[(from, to)]);
@@ -6075,7 +6173,41 @@ impl Shadow {
         if crate::host::geomtrace::on() {
             crate::host::geomtrace::taking(runs.iter().copied());
         }
-        let bytes = self.take_all(runs);
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let run_spans: Vec<(usize, usize, bool)> = if no_cache_zeros {
+            runs.to_vec()
+        } else {
+            Vec::new()
+        };
+        let (bytes, had_transient_zero) = self.take_all(runs);
+        let transient_zero = no_cache_zeros && had_transient_zero;
+        if transient_zero {
+            crate::prebuild_v2::note_transient_zero();
+            let copied = &mut *copied;
+            for &(run_from, run_to, _) in &run_spans {
+                victory_prebuild::transient_zero::invalidate_copied_state(
+                    &mut copied.pages,
+                    &mut copied.ranges,
+                    base,
+                    PAGE,
+                    run_from,
+                    run_to,
+                );
+            }
+            victory_prebuild::transient_zero::invalidate_overlapping_ranges(
+                &mut copied.ranges,
+                from,
+                to,
+            );
+        } else if crate::prebuild_v2::on() {
+            // Direct guest CPU stores (both write-watched and unwatched/view
+            // refreshes) supersede older GPU write intervals in CoherenceTracker (F-02).
+            for &(run_from, run_to, _) in &run_spans {
+                if run_from < run_to {
+                    crate::prebuild_v2::record_cpu_copy(run_from as u64, (run_to - run_from) as u64);
+                }
+            }
+        }
         // `VICTORY_SUBMIT_TAKE`: the pages captured at the submit, over what
         // was just read (after every part of the take is done).
         if let Some(snap) = submit.as_ref().filter(|_| !served.is_empty()) {
@@ -6101,8 +6233,8 @@ impl Shadow {
         }
         // (Not with a page left stale: the range is not all in the copy. Nor
         // with one taken from a snapshot: it holds the bytes of an earlier
-        // asking.)
-        if crate::watch::light() && !left && served.is_empty() {
+        // asking. Nor when a transient remap/unmapped read substituted zeros.)
+        if crate::watch::light() && !left && served.is_empty() && !transient_zero {
             // All of the range is in the copy as of this asking.
             copied.ranges[0] = (from, to, now);
             if to - from >= copied.ranges[1].1 - copied.ranges[1].0 {
@@ -6151,15 +6283,20 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    ///
+    /// Returns `(bytes_copied, had_transient_zero)` with exact per-call /
+    /// per-worker isolation so concurrent refreshes on unrelated shadows never
+    /// produce false positives.
+    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> (usize, bool) {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
+            let before = crate::host::thread_source_zero_count();
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
-            return bytes;
+            return (bytes, crate::host::thread_source_zero_count() != before);
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
         for (from, to, known) in runs {
@@ -6172,14 +6309,20 @@ impl Shadow {
             }
         }
         let this = std::ptr::from_ref(self) as usize;
+        let had_zero = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let had_zero_worker = Arc::clone(&had_zero);
         wide_each(parts.len(), move |i| {
             // SAFETY: `wide_each` returns when every part is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
+            let before = crate::host::thread_source_zero_count();
             this.take(from, to, known);
+            if crate::host::thread_source_zero_count() != before {
+                had_zero_worker.store(true, Ordering::Relaxed);
+            }
         });
-        bytes
+        (bytes, had_zero.load(Ordering::Relaxed))
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
@@ -6199,6 +6342,11 @@ impl Shadow {
             bits[page / 64] |= 1 << (page % 64);
         }
         self.landing.store(true, Ordering::Release);
+        crate::prebuild_v2::notify_overlapping_shadows_stale(
+            Some(self.id),
+            self.start as usize + from,
+            self.start as usize + to,
+        );
     }
 
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
@@ -6231,6 +6379,7 @@ impl Shadow {
                 at = next;
             }
         }
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -6238,8 +6387,20 @@ impl Shadow {
                     continue;
                 }
                 title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                // (Pages that are not there read as zeros, or preserve `held`
+                // bytes under `VICTORY_NO_CACHE_ZEROS=1` so VRAM is not clobbered.)
+                if no_cache_zeros {
+                    // SAFETY: `[from, to)` lies inside the copy's CPU side.
+                    let held_base = unsafe { self.twin().add(from - start).cast_const() };
+                    crate::host::copy_mapped_preserving_from(
+                        title.as_mut_ptr(),
+                        from as *const u8,
+                        held_base,
+                        to - from,
+                    );
+                } else {
+                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                }
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -6310,6 +6471,7 @@ impl Shadow {
         // CPU's side and the card's began as zeros both, and a shader may have
         // written the card's since.)
         let whole = !known && !self.keeps_card_stores() && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -6317,15 +6479,27 @@ impl Shadow {
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.twin().add(at - start), n) };
+                // (Pages that are not there read as zeros, or preserve `held`
+                // bytes under `VICTORY_NO_CACHE_ZEROS=1` so unmapped holes
+                // never trigger `card_changed_runs` of zeros over GPU VRAM.)
+                let had_hole = if no_cache_zeros {
+                    crate::host::copy_mapped_preserving_from(
+                        title.as_mut_ptr(),
+                        at as *const u8,
+                        held.as_ptr(),
+                        n,
+                    )
+                } else {
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    false
+                };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { refresh_runs(at, held, title) };
+                let runs = if whole && !had_hole { vec![(0, n)] } else { refresh_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -6375,18 +6549,32 @@ impl Shadow {
         let mut n = [0u64; 4];
         // Offsets of the parts written (for the card with `2`).
         let mut wrote: Vec<(usize, usize)> = Vec::new();
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let mut any_hole = false;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
             while at < to {
                 let len = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..len];
-                // (Pages that are not there read as zeros, as in `copy`.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, len, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else writes there (no shader's range holds it, and
                 // the parts of a refresh lie apart).
                 let held = unsafe { std::slice::from_raw_parts_mut(self.twin().add(at - start), len) };
+                // (Pages that are not there read as zeros, or preserve `held`
+                // under `VICTORY_NO_CACHE_ZEROS=1`.)
+                if no_cache_zeros {
+                    if crate::host::copy_mapped_preserving_from(
+                        title.as_mut_ptr(),
+                        at as *const u8,
+                        held.as_ptr(),
+                        len,
+                    ) {
+                        any_hole = true;
+                    }
+                } else {
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, len, false);
+                }
                 let parts = differing_parts(at, title, held);
                 n[0] += len as u64;
                 let differ: usize = parts.iter().map(|&(a, b)| b - a).sum();
@@ -6409,8 +6597,8 @@ impl Shadow {
         // (A snapshot taken meanwhile is told as before: it is cheap, and a
         // part left alone did not change.)
         self.changed(from - start, to - start);
-        if mode == GuardDiff::Card {
-            // Only what changed goes up (see the switch).
+        if mode == GuardDiff::Card || (any_hole && mode != GuardDiff::Audit) {
+            // Only what changed goes up (see the switch, or preserving holes).
             let sent: u64 = wrote.iter().map(|r| (r.1 - r.0) as u64).sum();
             GUARD_DIFF[4].fetch_add((to - from) as u64 - sent, Ordering::Relaxed);
             self.card_changed_runs(wrote.into_iter());
@@ -6462,19 +6650,66 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.twin().add(from - start) };
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let mut partial_valid: Option<Vec<(usize, usize)>> = None;
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
+            let mut upcheck_runs: Vec<(usize, usize)> = Vec::new();
+            let mut upcheck_had_hole = false;
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(unsafe { self.twin().add(a) }, (start + a) as *const u8, b - a, false);
+                let dst = unsafe { self.twin().add(a) };
+                if no_cache_zeros {
+                    if let Some(runs) = crate::host::copy_mapped_valid_runs(
+                        dst,
+                        (start + a) as *const u8,
+                        Some(dst.cast_const()),
+                        b - a,
+                    ) {
+                        upcheck_had_hole = true;
+                        upcheck_runs.extend(runs.into_iter().map(|(ra, rb)| (a + ra, a + rb)));
+                    } else {
+                        upcheck_runs.push((a, b));
+                    }
+                } else {
+                    crate::host::copy_mapped(dst, (start + a) as *const u8, b - a, false);
+                }
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+            if upcheck_had_hole {
+                partial_valid = Some(upcheck_runs);
+            }
+        } else if no_cache_zeros {
+            if let Some(runs) = crate::host::copy_mapped_valid_runs(
+                at,
+                from as *const u8,
+                Some(at.cast_const()),
+                to - from,
+            ) {
+                let base_off = from - start;
+                partial_valid = Some(
+                    runs.into_iter()
+                        .map(|(ra, rb)| (base_off + ra, base_off + rb))
+                        .collect(),
+                );
+            }
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
-        self.changed(from - start, to - start);
-        self.card_changed(from - start, to - start);
+        // Under `VICTORY_NO_CACHE_ZEROS=1`, skip marking unmapped hole subranges
+        // as `card_changed` so existing VRAM bytes are never overwritten over holes.
+        if let Some(runs) = partial_valid {
+            for (ra, rb) in runs {
+                if ra < rb {
+                    self.changed(ra, rb);
+                    self.card_changed(ra, rb);
+                }
+            }
+        } else {
+            self.changed(from - start, to - start);
+            self.card_changed(from - start, to - start);
+        }
         to - from
     }
 
@@ -6672,7 +6907,17 @@ impl Shadow {
             return self.data.load(Ordering::Acquire);
         };
         crate::host::name(&buffer, || format!("title buffer {:#x}+{:#x} (made on its first write)", self.start, self.len));
+        let no_cache_zeros = crate::prebuild_v2::no_cache_zeros();
+        let before_zeros = if no_cache_zeros {
+            crate::host::thread_source_zero_count()
+        } else {
+            0
+        };
         crate::host::copy_mapped(data, self.start as usize as *const u8, self.len as usize, false);
+        if no_cache_zeros && crate::host::thread_source_zero_count() != before_zeros {
+            crate::prebuild_v2::note_transient_zero();
+            self.mark_pages_stale(self.start as usize, (self.start + self.len) as usize);
+        }
         // The pointer first, then the buffer: whoever finds the buffer finds
         // the pointer too.
         self.data.store(data, Ordering::Release);
@@ -7469,6 +7714,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     let gone = buffers().remove(&(start, resource));
     if let Some(shadow) = gone.and_then(|e| e.shadow) {
         placed_left(&shadow);
+        crate::prebuild_v2::on_shadow_retired(shadow.id);
     }
 }
 
@@ -7718,6 +7964,7 @@ pub(crate) fn test_placed(placed: crate::inplace::Placed, start: u64, len: u64, 
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+    crate::prebuild_v2::on_guest_remap(at, len);
     making_changed(at, at.saturating_add(len));
     in_place_let_go_marked(at, len)
 }
@@ -7746,14 +7993,15 @@ pub(crate) fn in_place_let_go_marked(at: u64, len: u64) -> u64 {
     // after the look is missed either way (as before: making one does not
     // hold the mapping); what is found is taken out under the write lock.
     let in_window = |key: &(u64, u64), shadow: &Arc<Shadow>| shadow.place.is_some() && key.0 + key.1 > at;
+    let max_loose = MAX_LOOSE_LEN.load(Ordering::Acquire).max(WINDOW);
     let loose_has = {
         let _wait = timer(k::FREE_LOOSE_LOOK);
-        LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((at.saturating_sub(WINDOW), 0)..(end, 0)).any(|(key, s)| in_window(key, s))
+        LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((at.saturating_sub(max_loose), 0)..(end, 0)).any(|(key, s)| in_window(key, s))
     };
     if loose_has {
         let _held = timer(k::FREE_LOOSE_TAKE);
         let mut map = loose_write();
-        let keys: Vec<(u64, u64)> = map.range((at.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(key, s)| in_window(key, s)).map(|(key, _)| *key).collect();
+        let keys: Vec<(u64, u64)> = map.range((at.saturating_sub(max_loose), 0)..(end, 0)).filter(|(key, s)| in_window(key, s)).map(|(key, _)| *key).collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     // As `lookup` finds a buffer: among the 256 that start below.
@@ -7777,6 +8025,7 @@ pub(crate) fn in_place_let_go_marked(at: u64, len: u64) -> u64 {
     // there is in [`PLACED`].
     for shadow in &gone {
         placed_left(shadow);
+        crate::prebuild_v2::on_shadow_retired(shadow.id);
     }
     let missed = placed_missed(at, end);
     if !missed.is_empty() {
@@ -7932,6 +8181,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             carded(&shadow);
             entry.shadow = Some(shadow.clone());
             drop(map);
+            crate::prebuild_v2::register_shadow(&shadow);
             #[cfg(test)]
             test_pause(2);
             making.finish();
@@ -8654,11 +8904,27 @@ pub(crate) fn within_reach() -> (u64, u64) {
     within_reach_of(&keys)
 }
 
-/// With [`within`], for an ask whose window `named` is not in `map` (the
-/// windows, read-locked by the caller): the live window that serves it.
-/// The standing choice first, for any ask; a new choice only for an ask
-/// with a length (a root view's tail is chosen by [`longest_tail`]).
-fn served_within(map: &BTreeMap<(u64, u64), Arc<Shadow>>, named: (u64, u64), unsized_ask: bool) -> Option<Arc<Shadow>> {
+/// Maximum byte length of any loose window ever published in `LOOSE`
+/// (initially `WINDOW` = 4 MiB; grows dynamically when cross-4 MiB spans are
+/// inserted under `VICTORY_PREBUILD_V2=1` so `served_within` and
+/// `in_place_let_go_marked` scan back far enough without any arbitrary cap).
+static MAX_LOOSE_LEN: AtomicU64 = AtomicU64::new(WINDOW);
+
+/// With [`within`] (or `VICTORY_PREBUILD_V2=1`), for an ask whose window
+/// `named` is not in `map` (the windows, read-locked by the caller): the live
+/// window that serves it.
+///
+/// Under legacy `VICTORY_WINDOW_WITHIN=1` (`!prebuild_v2`), searches only the
+/// current 4 MiB cell and skips unsized asks (whose tails are handled by
+/// [`longest_tail`]). Under `VICTORY_PREBUILD_V2=1`, searches back by
+/// `MAX_LOOSE_LEN` so second-cell asks reuse covering multi-4 MiB spans, and
+/// allows unsized asks to reuse a live covering cross-span as well (F-08).
+fn served_within(
+    map: &BTreeMap<(u64, u64), Arc<Shadow>>,
+    named: (u64, u64),
+    unsized_ask: bool,
+    prebuild_v2: bool,
+) -> Option<Arc<Shadow>> {
     let standing = WITHIN.read().unwrap_or_else(|e| e.into_inner()).get(&named).copied();
     if let Some(outer) = standing
         && let Some(shadow) = map.get(&outer)
@@ -8666,7 +8932,7 @@ fn served_within(map: &BTreeMap<(u64, u64), Arc<Shadow>>, named: (u64, u64), uns
         WITHIN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if standing.is_none() && unsized_ask {
+    if standing.is_none() && unsized_ask && !prebuild_v2 {
         return None;
     }
     // Chosen under the table's own lock: one choice for a window, whichever
@@ -8681,11 +8947,16 @@ fn served_within(map: &BTreeMap<(u64, u64), Arc<Shadow>>, named: (u64, u64), uns
         table.remove(&named);
         WITHIN_COUNTS[3].fetch_add(1, Ordering::Relaxed);
     }
-    if unsized_ask {
+    if unsized_ask && !prebuild_v2 {
         return None;
     }
-    let (cell, _) = window_of(named.0, named.0 + named.1, WINDOW);
-    let outer = within_of(map.range((cell, 0)..=(named.0, u64::MAX)).map(|(key, _)| *key), named)?;
+    let scan_low = if prebuild_v2 {
+        let max_len = MAX_LOOSE_LEN.load(Ordering::Acquire).max(WINDOW);
+        named.0.saturating_sub(max_len)
+    } else {
+        window_of(named.0, named.0 + named.1, WINDOW).0
+    };
+    let outer = within_of(map.range((scan_low, 0)..=(named.0, u64::MAX)).map(|(key, _)| *key), named)?;
     let shadow = map.get(&outer)?.clone();
     table.insert(named, outer);
     WITHIN_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -8693,10 +8964,10 @@ fn served_within(map: &BTreeMap<(u64, u64), Arc<Shadow>>, named: (u64, u64), uns
     Some(shadow)
 }
 
-/// With [`within`], under the windows' write lock, before the window `key`
-/// just made is put into `map`: whether a choice came for it meanwhile
-/// (the window made is then given up). A choice whose window went is ended
-/// here, so that the window made is the only answer.
+/// With [`within`] (or `VICTORY_PREBUILD_V2=1`), under the windows' write lock,
+/// before the window `key` just made is put into `map`: whether a choice came
+/// for it meanwhile (the window made is then given up). A choice whose window
+/// went is ended here, so that the window made is the only answer.
 fn within_came(map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: (u64, u64)) -> bool {
     let mut table = WITHIN.write().unwrap_or_else(|e| e.into_inner());
     match table.get(&key).copied() {
@@ -8715,7 +8986,7 @@ fn within_came(map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: (u64, u64)) -> bool
 /// went and that nothing asked for again are ended here.
 pub(crate) fn within_counts() -> ([u64; 5], u64) {
     let counts = std::array::from_fn(|i| WITHIN_COUNTS[i].load(Ordering::Relaxed));
-    if !within() {
+    if !within() && !crate::prebuild_v2::on() {
         return (counts, 0);
     }
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -8770,8 +9041,13 @@ fn loose_write() -> Held<std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64
 }
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    let prebuild_v2 = crate::prebuild_v2::on();
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = if prebuild_v2 {
+        crate::prebuild_v2::canonical_loose_key(address, end)
+    } else {
+        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+    };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -8796,7 +9072,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     };
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    if prebuild_v2 || (!(unsized_ask && tails()) && !(any && fine() && !unsized_ask)) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
             note(shadow);
@@ -8807,7 +9083,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // under it any more; a window being made is in [`MAKING`], whose own
     // lock makes looking there and taking a place there one step).
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    let (start, len) = if prebuild_v2 {
+        named
+    } else if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
     } else if any && fine() && !unsized_ask {
@@ -8823,9 +9101,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // (`VICTORY_WINDOW_WITHIN`: a live window that holds all of this one.)
-    if within()
-        && let Some(shadow) = served_within(&map, (start, len), unsized_ask)
+    // (`VICTORY_WINDOW_WITHIN` or `VICTORY_PREBUILD_V2`: reuse an already-live
+    // covering window, e.g. a contiguous cross-4 MiB span, instead of creating
+    // a duplicate 4 MiB cell alongside it.)
+    if (within() || prebuild_v2)
+        && let Some(shadow) = served_within(&map, (start, len), unsized_ask, prebuild_v2)
     {
         note(&shadow);
         return Some(shadow);
@@ -8855,9 +9135,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         placed_add(shadow, len, true);
     }
     making_end(&making);
-    // (`VICTORY_WINDOW_WITHIN`: an ask chose a longer window for this one
-    // while it was made, and its slot shows that one: this one is given up.)
-    if within() && made.is_some() && within_came(&map, (start, len)) {
+    // (`VICTORY_WINDOW_WITHIN` or `VICTORY_PREBUILD_V2`: an ask chose a longer
+    // window for this one while it was made, and its slot shows that one: this
+    // one is given up.)
+    if (within() || prebuild_v2) && made.is_some() && within_came(&map, (start, len)) {
         drop(map);
         if let Some(shadow) = &made {
             placed_left(shadow);
@@ -8889,10 +9170,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     carded(&shadow);
     ordered_candidate(&shadow);
     note(&shadow);
+    if len > WINDOW {
+        MAX_LOOSE_LEN.fetch_max(len, Ordering::Release);
+    }
     if let Some(old) = map.insert((start, len), shadow.clone()) {
         placed_left(&old);
+        crate::prebuild_v2::on_shadow_retired(old.id);
     }
     drop(map);
+    if prebuild_v2 {
+        crate::prebuild_v2::register_shadow(&shadow);
+    }
     #[cfg(test)]
     test_pause(1);
     making.finish();
@@ -9368,6 +9656,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    crate::prebuild_v2::register_shadow(&shadow);
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -10694,3 +10983,218 @@ pub(crate) fn bench_clear() -> Vec<Arc<Shadow>> {
     }
     all
 }
+
+#[cfg(test)]
+mod prebuild_v2_backing_tests {
+    use super::*;
+
+    #[test]
+    fn backing_identity_is_aba_free_and_pruned_on_unregister_and_drop_f07() {
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        // Part 1: unregister path (no GPU required) on a unique virtual address.
+        let addr = 0x4200_0000_0000u64;
+        let resource1 = 0x1111_0001usize;
+        let resource2 = 0x1111_0002usize;
+        let s1 = Shadow::unbacked(addr, std::ptr::null_mut(), PAGE as u64, false);
+        let id1 = crate::prebuild_v2::ensure_backing_id(&s1);
+        assert_eq!(id1, victory_prebuild::BackingId(s1.id()));
+        {
+            let mut map = buffers();
+            map.insert(
+                (addr, resource1),
+                Entry {
+                    end: addr + PAGE as u64,
+                    shadow: Some(Arc::clone(&s1)),
+                },
+            );
+        }
+        let (before_s, before_i) = crate::prebuild_v2::tracked_backing_counts();
+        assert!(before_s >= 1 && before_i >= 1);
+
+        // Unregister S1 -> immediately removes S1 from SHADOWS + SPAN_INDEX.
+        unregister(resource1, addr);
+        let (after_s, after_i) = crate::prebuild_v2::tracked_backing_counts();
+        assert!(
+            after_s < before_s && after_i < before_i,
+            "shadow::unregister must prune prebuild_v2 metadata (F-07)"
+        );
+
+        // Re-create S2 at the exact same guest VA -> strictly distinct BackingId (zero ABA!).
+        let s2 = Shadow::unbacked(addr, std::ptr::null_mut(), PAGE as u64, false);
+        let id2 = crate::prebuild_v2::ensure_backing_id(&s2);
+        assert_ne!(id1, id2, "recreated shadow at reused guest VA must get distinct BackingId (F-07)");
+        {
+            let mut map = buffers();
+            map.insert(
+                (addr, resource2),
+                Entry {
+                    end: addr + PAGE as u64,
+                    shadow: Some(Arc::clone(&s2)),
+                },
+            );
+        }
+        unregister(resource2, addr);
+
+        // Part 2: real WARP D3D12 resource Drop path.
+        if let Some(host) = crate::host::host()
+            && let Some((buf, data)) = host.shared_buffer(PAGE as u64)
+        {
+            // SAFETY: live WARP buffer.
+            let gpu = unsafe { buf.GetGPUVirtualAddress() };
+            let real_shadow = Arc::new(Shadow::new(buf, data, gpu, addr + 0x10_0000, PAGE as u64));
+            let _ = crate::prebuild_v2::ensure_backing_id(&real_shadow);
+            let (with_real_s, with_real_i) = crate::prebuild_v2::tracked_backing_counts();
+            drop(real_shadow);
+            let (after_drop_s, after_drop_i) = crate::prebuild_v2::tracked_backing_counts();
+            assert!(
+                after_drop_s < with_real_s && after_drop_i < with_real_i,
+                "Drop for Shadow must prune prebuild_v2 metadata (F-07)"
+            );
+        }
+    }
+
+    #[test]
+    fn served_within_reuses_cross_cell_span_for_second_cell_and_unsized_ask_f08() {
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        let cell0 = 0x5100_0000_0000u64;
+        let cell1 = cell0 + WINDOW;
+        let cross = Shadow::unbacked(cell0, std::ptr::null_mut(), 2 * WINDOW, false);
+        let mut map = BTreeMap::new();
+        map.insert((cell0, 2 * WINDOW), Arc::clone(&cross));
+        MAX_LOOSE_LEN.fetch_max(2 * WINDOW, Ordering::Release);
+
+        // (a) Second-cell sized ask inside cell1 MUST reuse `(cell0, 2 * WINDOW)`.
+        let hit_cell1 = served_within(&map, (cell1, WINDOW), false, true)
+            .expect("second-cell ask must reuse covering cross-cell span (F-08)");
+        assert!(Arc::ptr_eq(&hit_cell1, &cross));
+
+        // (b) Unsized root-view ask inside cell0 MUST reuse `(cell0, 2 * WINDOW)`.
+        let hit_unsized = served_within(&map, (cell0, WINDOW), true, true)
+            .expect("unsized ask must reuse covering cross-cell span under V2 (F-08)");
+        assert!(Arc::ptr_eq(&hit_unsized, &cross));
+
+        // (c) `within_counts()` must prune stale `WITHIN` entries under V2 even if
+        // `VICTORY_WINDOW_WITHIN=0` (`(cell0, 2*WINDOW)` is not in global `LOOSE`).
+        let _ = within_counts();
+        let table = WITHIN.read().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !table.contains_key(&(cell1, WINDOW)) && !table.contains_key(&(cell0, WINDOW)),
+            "within_counts() must prune dead entries under VICTORY_PREBUILD_V2=1 (F-08)"
+        );
+    }
+
+    #[test]
+    fn partial_overlap_gpu_landing_invalidates_sibling_shadow_freshness_f08() {
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        let base = 0x5200_0000_0000u64;
+        let len = 2 * PAGE as u64;
+        // Overlapping pair sharing middle page `[base + PAGE, base + 2*PAGE)`:
+        // s_ab covers [base, base + 2*PAGE), s_bc covers [base + PAGE, base + 3*PAGE).
+        let s_ab = Shadow::unbacked(base, std::ptr::null_mut(), len, false);
+        let s_bc = Shadow::unbacked(base + PAGE as u64, std::ptr::null_mut(), len, false);
+        crate::prebuild_v2::register_shadow(&s_ab);
+        crate::prebuild_v2::register_shadow(&s_bc);
+
+        // Stamp `s_bc` fresh (both `copied.pages` and `copied.ranges`).
+        {
+            let mut copied = s_bc.copied.lock().unwrap_or_else(|e| e.into_inner());
+            copied.pages.fill(9);
+            copied.ranges[0] = ((base + PAGE as u64) as usize, (base + 3 * PAGE as u64) as usize, 9);
+        }
+
+        // GPU write lands in `s_ab` over the shared middle page `[PAGE, 2*PAGE)`.
+        s_ab.note_landing(PAGE, 2 * PAGE);
+
+        // Sibling `s_bc` MUST have its overlapping page 0 AND cached range invalidated!
+        {
+            let copied = s_bc.copied.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                copied.pages[0], 0,
+                "overlapping page on sibling shadow must be marked stale on GPU landing (F-08)"
+            );
+            assert_eq!(
+                copied.pages[1], 9,
+                "non-overlapping page on sibling shadow should remain fresh"
+            );
+            assert_eq!(
+                copied.ranges[0],
+                (0, 0, 0),
+                "overlapping cached whole-range freshness on sibling must be cleared (F-08)"
+            );
+        }
+
+        crate::prebuild_v2::on_shadow_retired(s_ab.id());
+        crate::prebuild_v2::on_shadow_retired(s_bc.id());
+    }
+
+    #[test]
+    fn concurrent_backing_registration_and_retirement_has_zero_leak_n07() {
+        let _v2 = crate::prebuild_v2::ScopedPrebuildV2::enable();
+        // Stress atomic single-lock BackingRegistry with 10,000 shadows across
+        // 4 paired register/retire threads (8 OS threads total) continuously
+        // racing `register_shadow` against `on_shadow_retired` on the same IDs.
+        const PAIRS: usize = 4;
+        const PER_PAIR: usize = 2_500;
+        let base_va = 0x5600_0000_0000u64;
+        let mut handles = Vec::with_capacity(PAIRS * 2);
+        for p in 0..PAIRS {
+            let (tx, rx) = std::sync::mpsc::channel::<(Arc<Shadow>, u64)>();
+            handles.push(std::thread::spawn(move || {
+                let _v2_reg = crate::prebuild_v2::ScopedPrebuildV2::enable();
+                for i in 0..PER_PAIR {
+                    let addr = base_va + ((p * PER_PAIR + i) as u64) * (PAGE as u64);
+                    let s = Shadow::unbacked(addr, std::ptr::null_mut(), PAGE as u64, false);
+                    let id = s.id();
+                    let _ = tx.send((Arc::clone(&s), id));
+                    crate::prebuild_v2::register_shadow(&s);
+                }
+            }));
+            handles.push(std::thread::spawn(move || {
+                let _v2_ret = crate::prebuild_v2::ScopedPrebuildV2::enable();
+                let mut ids = Vec::with_capacity(PER_PAIR);
+                while let Ok((_s, id)) = rx.recv() {
+                    crate::prebuild_v2::on_shadow_retired(id);
+                    ids.push(id);
+                }
+                // Second pass ensures any shadow whose `register_shadow` ran after
+                // the racing retire is also cleanly retired before exit.
+                for id in ids {
+                    crate::prebuild_v2::on_shadow_retired(id);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        // Invariant: `shadows.len()` and `spans.len()` MUST ALWAYS stay strictly equal
+        // (zero orphaned SPAN_INDEX entries under concurrent register/retire, N-07).
+        let (shadows_len, spans_len) = crate::prebuild_v2::tracked_backing_counts();
+        assert_eq!(
+            shadows_len, spans_len,
+            "atomic BackingRegistry must never orphan SPAN_INDEX entries (shadows={shadows_len}, spans={spans_len}, N-07)"
+        );
+
+        // Also verify `shadow::exact` registers its created shadow in `BACKINGS` (N-07).
+        if crate::host::host().is_some() {
+            let exact_va = 0x5900_0000_0010u64;
+            if let Some(ex) = exact(exact_va, 4096) {
+                let (s_after, i_after) = crate::prebuild_v2::tracked_backing_counts();
+                assert_eq!(s_after, i_after);
+                assert!(
+                    s_after >= 1,
+                    "shadow::exact must register its shadow in BACKINGS (N-07)"
+                );
+                // Clean up from EXACT cache so Drop/retire is verified too.
+                EXACT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .1
+                    .remove(&(exact_va, 4096));
+                drop(ex);
+                let (s_done, i_done) = crate::prebuild_v2::tracked_backing_counts();
+                assert_eq!(s_done, i_done);
+            }
+        }
+    }
+}
+

@@ -1316,7 +1316,34 @@ pub(crate) fn submissions() -> (u64, u64) {
 ///   translated, which does not ask the switch, and recordings are counted
 ///   whatever it says, so a release after it turns on finds them.
 pub(crate) fn retire_by_owner() -> bool {
+    #[cfg(test)]
+    if TEST_RETIRE_BY_OWNER_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
     crate::toggled!("VICTORY_RETIRE_BY_OWNER")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RETIRE_BY_OWNER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedRetireByOwnerOff(bool);
+
+#[cfg(test)]
+impl ScopedRetireByOwnerOff {
+    pub(crate) fn disable() -> Self {
+        let prev = TEST_RETIRE_BY_OWNER_OFF.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedRetireByOwnerOff {
+    fn drop(&mut self) {
+        TEST_RETIRE_BY_OWNER_OFF.with(|c| c.set(self.0));
+    }
 }
 
 /// Since the start, for the memory line ([`retire_by_owner`]): objects
@@ -1435,6 +1462,7 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    crate::prebuild_v2::on_fence_landed(finished);
     bury_through(finished.saturating_sub(bury_lag()), None);
 }
 
@@ -2547,6 +2575,13 @@ pub(crate) struct HostList {
     last_late: std::sync::atomic::AtomicU64,
     /// Fast rejection for recordings that have never had an exact copy.
     has_draw_input_writer: std::sync::atomic::AtomicBool,
+    /// Set whenever any GPU write (`Shadow::gpu_writes` / `place_copy` /
+    /// `MergeSubranges`) touches this list, including in-place and
+    /// `VICTORY_WC_NO_BACK` targets that skip `Step::GpuWrite` (F-09).
+    has_gpu_uav_write: std::sync::atomic::AtomicBool,
+    /// Cached result of replay immutability analysis computed once at `Close()`
+    /// when `VICTORY_PREBUILD_V2=1` (always `false` when `VICTORY_PREBUILD_V2=0`).
+    concurrent_replay_safe: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4575,13 +4610,23 @@ impl Deferred {
         self.uploads.push(held);
     }
 
-    /// The steps recorded last write title memory: what was brought up to
-    /// date before them is not any more.
-    fn title_written(&mut self) {
+    /// Clears refresh/fill caches and legacy single-slot draw input without
+    /// wiping `Inputs::v2_tracker`, used after known `place_copy` or
+    /// `defer_copy` steps that already updated/split `v2_tracker` (N-03).
+    fn title_written_caches(&mut self) {
         self.refreshed.clear();
         self.last_refresh.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        if let Some(inputs) = self.draw_inputs.as_mut() {
+            inputs.invalidate_legacy();
+        }
+    }
+
+    /// The steps recorded last write title memory: what was brought up to
+    /// date before them is not any more.
+    fn title_written(&mut self) {
+        self.title_written_caches();
         if let Some(inputs) = self.draw_inputs.as_mut() {
             inputs.invalidate();
         }
@@ -5960,6 +6005,112 @@ fn stale_under_flights(runs: &[&HostList], pipeline: bool) -> Vec<(std::sync::Ar
         }
     });
     stale_of_spans(spans, scanning)
+}
+
+/// Under `VICTORY_PREBUILD_V2=1`, checks whether any refresh or GPU write in
+/// `runs` conflicts with an active in-flight GPU write on a distinct backing,
+/// an unsynchronized cross-queue producer, or an unsynchronized cross-queue
+/// in-flight reader (F-01, F-02, N-05). Returns `false` immediately when V2 is
+/// off. When `own` (`VICTORY_RELAY=2` / `card_steps`) is `Some`, same-queue
+/// GPU ordering for `own.list()` and steps skipped via `own.takes(list, i)` is
+/// already proven on the card, so only unsynchronized cross-queue hazards and
+/// remaining non-taken steps are checked.
+fn submission_has_coherence_hazard(
+    runs: &[&HostList],
+    pipeline: bool,
+    own: Option<&card_steps::Taken>,
+) -> bool {
+    if !crate::prebuild_v2::on() {
+        return false;
+    }
+    if let Some(taken) = own {
+        for list in runs {
+            let is_own = std::ptr::eq(taken.list(), *list);
+            let deferred = list.deferred();
+            for (i, step) in deferred.copies.iter().enumerate() {
+                if !is_own && taken.takes(list, i) {
+                    continue;
+                }
+                match step {
+                    Step::Refresh(shadow, address, len) => {
+                        let requires_sync = if is_own {
+                            crate::prebuild_v2::submission_read_requires_cross_queue_sync(
+                                *address as u64,
+                                *len as u64,
+                            )
+                        } else {
+                            crate::prebuild_v2::submission_read_requires_sync(
+                                *address as u64,
+                                *len as u64,
+                                shadow,
+                            )
+                        };
+                        if requires_sync {
+                            return true;
+                        }
+                    }
+                    Step::Placed(p) => {
+                        if crate::prebuild_v2::submission_write_has_reader_hazard(
+                            p.dst as u64,
+                            p.len as u64,
+                        ) {
+                            return true;
+                        }
+                    }
+                    Step::GpuWrite(_, address, len) => {
+                        if crate::prebuild_v2::submission_write_has_reader_hazard(
+                            *address as u64,
+                            *len as u64,
+                        ) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return false;
+    }
+    let mut hazard = false;
+    fold::refreshes(runs, pipeline, |shadow, address, len| {
+        if !hazard
+            && crate::prebuild_v2::submission_read_requires_sync(
+                address as u64,
+                len as u64,
+                shadow,
+            )
+        {
+            hazard = true;
+        }
+    });
+    if hazard {
+        return true;
+    }
+    for list in runs {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            match step {
+                Step::Placed(p) => {
+                    if crate::prebuild_v2::submission_write_has_reader_hazard(
+                        p.dst as u64,
+                        p.len as u64,
+                    ) {
+                        return true;
+                    }
+                }
+                Step::GpuWrite(_, address, len) => {
+                    if crate::prebuild_v2::submission_write_has_reader_hazard(
+                        *address as u64,
+                        *len as u64,
+                    ) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Whether the copies shaders may be writing are gathered in the walk of the
@@ -7352,6 +7503,8 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 last_late: std::sync::atomic::AtomicU64::new(0),
                 has_draw_input_writer: std::sync::atomic::AtomicBool::new(false),
+                has_gpu_uav_write: std::sync::atomic::AtomicBool::new(false),
+                concurrent_replay_safe: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -9432,6 +9585,8 @@ impl Host {
         xs.to(crate::xfer::Stage::Sweep);
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // Per-queue submission attribution for exact fence Signal/Wait tracking (N-05).
+        crate::prebuild_v2::note_queue_submitted(this_submission);
         // The results of the card these lists write land with this number.
         crate::memory::results_sent(runs, this_submission);
         // The ranges shaders write are counted for it (with the relay).
@@ -9463,35 +9618,44 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            // With flights in the air (`VICTORY_UNDER_IN_ASK`): in the same
-            // walk, per copy shaders may be writing, the span of what is
-            // refreshed, as [`stale_under_flights`] gathers it in a walk of
-            // its own.
             let under_in_ask = behind && under_in_ask();
             let mut pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
             let mut places: ByCopy<Option<usize>> = ByCopy::default();
-            // (`VICTORY_LIST_FOLD`: of a list folded at its close each copy
-            // comes once, with the span of its refreshes.)
+            // (`VICTORY_LIST_FOLD` / `VICTORY_PREBUILD_V2`: of a list folded at
+            // its close each copy comes once with the span of its refreshes,
+            // dynamically checking `shadow.asked_ahead()` at submit time so
+            // `GUARDED`/`NOT_WATCHED` transitions are never stale — F-11, F-13.)
             fold::refreshes(runs, pipeline, |shadow, address, len| {
                 if shadow.asked_ahead() {
-                    let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((address, address + len));
+                    let span = spans
+                        .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                        .or_insert((address, address + len));
                     *span = (span.0.min(address), span.1.max(address + len));
                 }
                 if under_in_ask {
-                    let place = places.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                        shadow.writes_pending().then(|| {
-                            pending.push((shadow.clone(), address, address + len));
-                            pending.len() - 1
-                        })
-                    });
+                    let place = places
+                        .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                        .or_insert_with(|| {
+                            shadow.writes_pending().then(|| {
+                                pending.push((shadow.clone(), address, address + len));
+                                pending.len() - 1
+                            })
+                        });
                     if let Some(i) = *place {
                         let s = &mut pending[i];
                         (s.1, s.2) = (s.1.min(address), s.2.max(address + len));
                     }
                 }
             });
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            // Never hold the planner lock across `watch::ask_once` or GPU
+            // `settle()` waits; materialize into a stack-owned `Vec` (N-08).
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            if crate::prebuild_v2::on() {
+                crate::prebuild_v2::plan_watch_ranges_into(spans.into_values(), &mut ranges);
+            } else {
+                ranges.extend(spans.into_values());
+            }
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -9521,11 +9685,29 @@ impl Host {
                 self.settle_stale(&mut submitted, runs, stale, &ranges, pipeline);
                 settled += settling.elapsed();
                 xs.skip();
+            } else if behind && submission_has_coherence_hazard(runs, pipeline, own.as_ref()) {
+                // Explicit cross-backing / cross-queue coherence settle (F-01, F-02, N-05):
+                // an in-flight submission holds authoritative GPU bytes in a
+                // distinct backing or unsynchronized queue, or reads bytes this
+                // submission writes across queues.
+                xs.to(crate::xfer::Stage::Late);
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_STALE);
+                crate::watch::ask_once(&ranges);
+                crate::prebuild_v2::note_sync_merge();
+                settled += settling.elapsed();
+                xs.skip();
             }
-        } else if behind && !stale_under_flights(runs, pipeline).is_empty() {
+        } else if behind
+            && (!stale_under_flights(runs, pipeline).is_empty()
+                || submission_has_coherence_hazard(runs, pipeline, own.as_ref()))
+        {
             xs.to(crate::xfer::Stage::Late);
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
+            if crate::prebuild_v2::on() {
+                crate::prebuild_v2::note_sync_merge();
+            }
             settled += settling.elapsed();
             xs.skip();
         }
@@ -9549,7 +9731,12 @@ impl Host {
         // lists write over: the queue waits for them before the lists run.
         let mut ahead_waits: Vec<(ID3D12Fence, u64)> = Vec::new();
         for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let uploads = list.run_deferred(
+                &mut batch,
+                &air,
+                this_submission,
+                |i| own.as_ref().is_some_and(|own| own.takes(list, i)),
+            );
             ahead_waits.append(&mut list.deferred().ahead_waits);
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads) {
@@ -9578,6 +9765,15 @@ impl Host {
         xs.to(crate::xfer::Stage::Steps);
         stage.next("submit: the last refreshes");
         batch.flush();
+        if crate::prebuild_v2::on() {
+            fold::refreshes(runs, pipeline, |_, address, len| {
+                crate::prebuild_v2::register_in_flight_reader(
+                    address as u64,
+                    len as u64,
+                    this_submission,
+                );
+            });
+        }
         crate::watch::ask_once_end();
         xs.to(crate::xfer::Stage::Last);
         #[cfg(feature = "diagnostics")]
@@ -9716,6 +9912,9 @@ impl Host {
             // A present handed to its own thread goes to the card first.
             wait_present();
             self.wait_ahead(&ahead_waits);
+            if !ahead_waits.is_empty() {
+                crate::prebuild_v2::note_copy_queue_sync();
+            }
             let title_readers = descriptor_fence::lock_readers(&title_heaps);
             descriptor_fence::stamp_readers(&title_heaps, *submitted);
             // SAFETY: closed lists; the fence is ours.
@@ -9795,6 +9994,9 @@ impl Host {
         let mut fsr_color_signalled = !groups.is_empty();
         submitting(2, runs.len());
         self.wait_ahead(&ahead_waits);
+        if !ahead_waits.is_empty() {
+            crate::prebuild_v2::note_copy_queue_sync();
+        }
         let mut title_readers = Some(descriptor_fence::lock_readers(&title_heaps));
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
@@ -10512,6 +10714,8 @@ impl HostList {
         self.take_coming();
         audit::closing(self);
         // (Behind everything the close puts among the steps.)
+        // Unified close-time fold (`VICTORY_LIST_FOLD` or `VICTORY_PREBUILD_V2`)
+        // accelerates all 4 submission passes with zero duplicate template work (F-11).
         self.fold();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -10521,6 +10725,10 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        if crate::prebuild_v2::on() {
+            let safe = !self.has_mutable_replay_state();
+            self.concurrent_replay_safe.store(safe, Ordering::Release);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -10533,6 +10741,72 @@ impl HostList {
         if let Some(using) = self.using.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             using.closed(calls);
         }
+    }
+
+    /// Marks that any GPU write (including in-place or `VICTORY_WC_NO_BACK`
+    /// targets that return early before `Step::GpuWrite`) touched this list,
+    /// disqualifying concurrent replay (F-09).
+    #[inline]
+    pub(crate) fn note_gpu_uav_write(&self) {
+        self.has_gpu_uav_write.store(true, Ordering::Release);
+    }
+
+    /// Whether this closed host list owns per-list mutable prelude, twin,
+    /// readback, budget, shader-write, diagnostic query/capture, or scratch
+    /// state that prevents overlapping D3D12 replays (F-09).
+    pub(super) fn has_mutable_replay_state(&self) -> bool {
+        if self.has_gpu_uav_write.load(Ordering::Acquire)
+            || self.has_draw_input_writer.load(Ordering::Acquire)
+            || self.budget.get().is_some()
+            || self.card_budget.get().is_some()
+            || self.prelude.get().and_then(Option::as_ref).is_some()
+        {
+            return true;
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.stamps.get().and_then(Option::as_ref).is_some()
+            || self.fsr_color.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        {
+            return true;
+        }
+        let has_states = !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.stencil_states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if has_states {
+            return true;
+        }
+        let deferred = self.deferred();
+        !deferred.backs.is_empty()
+            || !deferred.texture_backs.is_empty()
+            || !deferred.textures.is_empty()
+            || !deferred.writes.is_empty()
+            || !deferred.ahead_waits.is_empty()
+            || deferred.budget_zeroed
+            || deferred.copies.iter().any(|s| {
+                matches!(
+                    s,
+                    Step::Fill(..)
+                        | Step::Copy(..)
+                        | Step::Run(..)
+                        | Step::Host(..)
+                        | Step::Placed(..)
+                        | Step::GpuWrite(..)
+                        | Step::Budget(..)
+                        | Step::Texture(..)
+                )
+            })
+    }
+
+    /// Whether this closed host list is proven immutable and safe for
+    /// overlapping / same-submission concurrent replay under `VICTORY_PREBUILD_V2=1`.
+    ///
+    /// Lock-free O(1): immediately returns `false` without touching any mutex
+    /// when `VICTORY_PREBUILD_V2=0`.
+    pub(crate) fn is_concurrent_replay_safe(&self) -> bool {
+        if !crate::prebuild_v2::on() {
+            return false;
+        }
+        self.concurrent_replay_safe.load(Ordering::Acquire)
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -10568,6 +10842,8 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.last_late.store(0, Ordering::Relaxed);
         self.has_draw_input_writer.store(false, Ordering::Relaxed);
+        self.has_gpu_uav_write.store(false, Ordering::Relaxed);
+        self.concurrent_replay_safe.store(false, Ordering::Relaxed);
         self.changed_something();
         crate::memory::results_list_reset(self);
         #[cfg(feature = "diagnostics")]
@@ -11667,6 +11943,7 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        self.cpu_copy_draw_input(&mut deferred, dst as u64, len as u64);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
@@ -11677,13 +11954,16 @@ impl HostList {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
             if join_copies() {
                 *n += len;
+                if let Some(inputs) = deferred.draw_inputs.as_mut() {
+                    inputs.invalidate_legacy();
+                }
                 return;
             }
         }
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        deferred.title_written_caches();
         self.changed_something();
     }
 
@@ -12256,6 +12536,7 @@ impl HostList {
         &self,
         batch: &mut Batch,
         air: &[(usize, usize)],
+        submission_id: u64,
         taken: impl Fn(usize) -> bool,
     ) -> Vec<(crate::texture::PreludeUpload, bool)> {
         #[cfg(feature = "diagnostics")]
@@ -12319,6 +12600,7 @@ impl HostList {
                         crate::port_journal::prep_wrote();
                     }
                     copy_into_title(crate::writes::Writer::CpuCopy, dst as *mut u8, src as *const u8, len);
+                    crate::prebuild_v2::record_cpu_copy(dst as u64, len as u64);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -12359,6 +12641,13 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    crate::prebuild_v2::record_submitted_gpu_write(
+                        &p.shadow,
+                        p.dst as u64,
+                        p.len as u64,
+                        submission_id,
+                        victory_prebuild::WriteKind::ExactGpuCopy,
+                    );
                     (started, p.len, 2)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -12435,6 +12724,13 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     shadow.writing(*address, *len);
+                    crate::prebuild_v2::record_submitted_gpu_write(
+                        shadow,
+                        *address as u64,
+                        *len as u64,
+                        submission_id,
+                        victory_prebuild::WriteKind::GpuShaderUav,
+                    );
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);
@@ -13698,18 +13994,61 @@ pub(crate) fn copy_into_title(writer: crate::writes::Writer, dst: *mut u8, src: 
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    let _ = copy_mapped_impl(dst, src, len, title_dst, None, None);
+}
+
+/// Like [`copy_mapped`] for host destinations (`!title_dst`), except when a
+/// whole bulk read fails because some guest pages are unmapped or concurrently
+/// remapped, unmapped regions/4 KiB holes preserve bytes from `fallback` (or
+/// leave `dst` untouched in place when `fallback == dst`) instead of writing
+/// zeros over authoritative GPU or prior CPU data.
+///
+/// On the happy path (whole bulk read succeeds), performs zero extra copies.
+/// Returns `true` if the bulk read failed and fell back to sparse/piece reads.
+pub(crate) fn copy_mapped_preserving_from(
+    dst: *mut u8,
+    src: *const u8,
+    fallback: *const u8,
+    len: usize,
+) -> bool {
+    copy_mapped_impl(dst, src, len, false, Some(fallback), None)
+}
+
+/// Like [`copy_mapped_preserving_from`], returning `None` on the fast path when
+/// the whole bulk read succeeds (zero allocation), or `Some(mapped_runs)`
+/// containing the coalesced relative byte subranges `[a, b)` inside `0..len`
+/// that were actually mapped and read cleanly when a sparse/piece fallback ran.
+pub(crate) fn copy_mapped_valid_runs(
+    dst: *mut u8,
+    src: *const u8,
+    fallback: Option<*const u8>,
+    len: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let mut valid = Vec::new();
+    let had_fallback = copy_mapped_impl(dst, src, len, false, fallback, Some(&mut valid));
+    had_fallback.then_some(valid)
+}
+
+fn copy_mapped_impl(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    title_dst: bool,
+    fallback: Option<*const u8>,
+    mapped_runs: Option<&mut Vec<(usize, usize)>>,
+) -> bool {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
             // SAFETY: timing only: the caller vouches for the source.
             unsafe { std::ptr::copy(src, dst, len) };
-            return;
+            return false;
         }
-        2 => return,
+        2 => return false,
         _ => {}
     }
     if len == 0 {
-        return;
+        return false;
     }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
@@ -13722,7 +14061,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let ask_first = title_dst
         && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
     if ask_first && !crate::texture::committed(dst, len) {
-        return;
+        return false;
     }
     // The kernel writes the destination: it must not be guarded. With
     // `VICTORY_COPY_MEMORY_AS_COPY` it stays unguarded until the copy is done
@@ -13764,22 +14103,54 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
-        return;
+        return false;
     }
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
-        return;
+        return false;
+    }
+    if !title_dst {
+        SOURCE_ZEROS.fetch_add(1, Ordering::Relaxed);
+        THREAD_SOURCE_ZEROS.with(|c| c.set(c.get().wrapping_add(1)));
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
-    read_unread(src, dst, len, title_dst);
+    read_unread_with_fallback(src, dst, len, title_dst, fallback, mapped_runs);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    !title_dst
+}
+
+/// Monotonic counter incremented whenever a source read (`!title_dst`) in
+/// [`copy_mapped`] falls back to [`read_unread`] and may substitute zeros for
+/// unmapped or concurrently remapped pages.
+static SOURCE_ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Per-thread transient-zero counter so concurrent `wide_each` /
+    /// `VICTORY_PREP_PIPELINE` refresh workers on unrelated shadows never
+    /// produce false positives for each other.
+    static THREAD_SOURCE_ZEROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Current [`SOURCE_ZEROS`] count across all threads (diagnostics).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn source_zero_count() -> u64 {
+    SOURCE_ZEROS.load(Ordering::Relaxed)
+}
+
+/// Current thread's transient-zero fallback count, used by `Shadow::take_all`
+/// under `VICTORY_NO_CACHE_ZEROS=1` / `VICTORY_PREBUILD_V2=1` for exact
+/// per-operation isolation without cross-shadow contention or false positives.
+#[inline]
+pub(crate) fn thread_source_zero_count() -> u64 {
+    THREAD_SOURCE_ZEROS.with(std::cell::Cell::get)
 }
 
 /// [`copy_mapped`] of a source (not a title destination) whose first read
@@ -13819,11 +14190,39 @@ fn source_read_again(
 /// What [`copy_mapped`] reads when it could not read `len` bytes whole:
 /// what is there, zeros for the rest (a big source skips the holes Windows
 /// reports; others go piece by piece).
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_unread(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
+    read_unread_with_fallback(src, dst, len, title_dst, None, None);
+}
+
+#[inline]
+fn push_mapped_run(out: &mut Option<&mut Vec<(usize, usize)>>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some(runs) = out.as_deref_mut() {
+        if let Some(last) = runs.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+        } else {
+            runs.push((start, end));
+        }
+    }
+}
+
+fn read_unread_with_fallback(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    title_dst: bool,
+    fallback: Option<*const u8>,
+    mut mapped_runs: Option<&mut Vec<(usize, usize)>>,
+) {
     if !title_dst && len >= 64 << 10 {
-        read_sparse(src, dst, len);
+        read_sparse(src, dst, len, fallback, &mut mapped_runs);
     } else {
-        read_pieces(src, dst, len);
+        read_pieces(src, dst, len, fallback, 0, &mut mapped_runs);
     }
 }
 
@@ -13836,8 +14235,11 @@ static SOURCE_READS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::ato
 /// Whether a source read while the title's mapping changed is read again
 /// once the change is done (`VICTORY_SOURCE_RETRY=1`; off by default until
 /// an A/B run, `VICTORY_AB=20,VICTORY_SOURCE_RETRY`), instead of its pages
-/// away for that moment being read as zeros.
+/// away for that moment being read as zeros. Also enabled by `VICTORY_PREBUILD_V2=1`.
 fn source_retry() -> bool {
+    if crate::prebuild_v2::on() {
+        return true;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SOURCE_RETRY") {
         return on;
@@ -13866,9 +14268,30 @@ fn source_reads_line(frames: f64) {
     );
 }
 
+/// Fills an unmapped hole `[to, to + n)` either from `fallback` at `offset`
+/// (leaving `to` untouched when `fallback == dst`) or with zeros.
+#[inline]
+fn fill_hole(to: *mut u8, offset: usize, n: usize, fallback: Option<*const u8>, dst: *mut u8) {
+    if let Some(fb) = fallback {
+        if fb != dst.cast_const() {
+            // SAFETY: caller guarantees `fallback` spans at least `len` readable
+            // bytes and `to` spans `n` writable host bytes.
+            unsafe { std::ptr::copy_nonoverlapping(fb.wrapping_add(offset), to, n) };
+        }
+    } else {
+        zero(to, n);
+    }
+}
+
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
-fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+fn read_sparse(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    fallback: Option<*const u8>,
+    mapped_runs: &mut Option<&mut Vec<(usize, usize)>>,
+) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -13877,40 +14300,63 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
+        let sub_fallback = fallback.map(|fb| fb.wrapping_add(offset));
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces(at, to, remaining, sub_fallback, offset, mapped_runs);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-            // SAFETY: this path is only used with a writable host destination.
-            unsafe { to.write_bytes(0, n) };
-        } else if !read(at, to, n) {
+            if let Some(fb) = fallback {
+                if fb != dst.cast_const() {
+                    // SAFETY: `to` is a writable host destination and `fb` spans `len` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(fb.wrapping_add(offset), to, n) };
+                }
+            } else {
+                // SAFETY: this path is only used with a writable host destination.
+                unsafe { to.write_bytes(0, n) };
+            }
+        } else if read(at, to, n) {
+            push_mapped_run(mapped_runs, offset, offset + n);
+        } else {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            read_pieces(at, to, n, sub_fallback, offset, mapped_runs);
         }
         offset += n;
     }
 }
 
-fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+fn read_pieces(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    fallback: Option<*const u8>,
+    base_offset: usize,
+    mapped_runs: &mut Option<&mut Vec<(usize, usize)>>,
+) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
-    // that fails), zeros for what cannot be read.
+    // that fails), zeros (or `fallback` bytes) for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
-        let to = dst.wrapping_add(at - src as usize);
-        if !read(at as *const u8, to, n) {
+        let off = at - src as usize;
+        let to = dst.wrapping_add(off);
+        if read(at as *const u8, to, n) {
+            push_mapped_run(mapped_runs, base_offset + off, base_offset + off + n);
+        } else {
             for_pieces(at, n, 4 << 10, |at, n| {
-                let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
+                let off = at - src as usize;
+                let to = dst.wrapping_add(off);
+                if read(at as *const u8, to, n) {
+                    push_mapped_run(mapped_runs, base_offset + off, base_offset + off + n);
+                } else {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    zero(to, n);
+                    fill_hole(to, off, n, fallback, dst);
                 }
             });
         }
@@ -14722,6 +15168,7 @@ impl Meter {
             crate::shadow::exact_line(frames);
             #[cfg(feature = "diagnostics")]
             draw_inputs::line(frames);
+            crate::prebuild_v2::line(frames);
             crate::descriptor::sync_line(frames);
             descriptor_fence::vacate_line();
             late_line(frames);
