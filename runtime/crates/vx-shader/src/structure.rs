@@ -98,6 +98,12 @@ pub struct Bools {
     memo: Vec<[u32; 4]>,
     /// Results stored in `memo` since it last grew.
     memo_stored: usize,
+    /// Pairs [`Self::disjoint`] lately proved disjoint, by the hash of the pair
+    /// ([`disjoint_key`]; `u64::MAX`: empty), a later one overwriting: a lost one is proved
+    /// again. The nodes never change, so neither does a pair's answer.
+    apart: Vec<u64>,
+    /// Pairs stored in `apart` since it last grew.
+    apart_stored: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -151,14 +157,37 @@ fn unique_slot(h: u64, b: Bool) -> u32 {
 /// Slots in a fresh `ite` cache ([`Bools::memo`]), kept small as most shaders never fill it:
 /// it grows 4x when an eighth full, up to `MEMO_MAX`.
 const MEMO_MIN: usize = 1 << 8;
-/// Cap on the lossy `ite` cache (16 bytes a slot, so 16 MiB at most).
-const MEMO_MAX: usize = 1 << 20;
+/// Cap on the lossy `ite` cache (16 bytes a slot, so 4 MiB at most). A result it loses is made
+/// again without a new node, so the cap changes only the time a translation takes: past a few
+/// MiB a translating thread's cache no longer stays in the processor's, and the cache is slower
+/// than making those results again (`translate --jobs 8` of 26,000 programs, median of five:
+/// 16 MiB 77.3 s, 8 MiB 69.9 s, 4 MiB 62.5 s).
+const MEMO_MAX: usize = 1 << 18;
 
 /// The slot of `ite(f, g, h)` in a [`Bools::memo`] of `len` slots.
 #[inline]
 fn memo_slot(f: Bool, g: Bool, h: Bool, len: usize) -> usize {
     let x = (u64::from(f.0) | u64::from(g.0) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ u64::from(h.0).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((x ^ x >> 29) as usize) & (len - 1)
+}
+
+/// Slots in a fresh [`Bools::apart`]; it grows 4x when an eighth full, up to `APART_MAX`.
+const APART_MIN: usize = 1 << 8;
+/// Cap on the lossy [`Bools::apart`] (8 bytes a slot, so 2 MiB at most).
+const APART_MAX: usize = 1 << 18;
+
+/// The key of the pair (`a`, `b` negated where `neg`) in [`Bools::apart`]: node numbers are
+/// below `MAX_NODES`, so it is never `u64::MAX`.
+#[inline]
+fn disjoint_key(a: Bool, b: Bool, neg: bool) -> u64 {
+    u64::from(a.0) | u64::from(b.0) << 32 | u64::from(neg) << 31
+}
+
+/// The slot of `key` in a [`Bools::apart`] of `len` slots.
+#[inline]
+fn apart_slot(key: u64, len: usize) -> usize {
+    let x = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     ((x ^ x >> 29) as usize) & (len - 1)
 }
 
@@ -172,6 +201,8 @@ impl Bools {
             unique: vec![0; UNIQUE_MIN],
             memo: vec![[u32::MAX; 4]; MEMO_MIN],
             memo_stored: 0,
+            apart: vec![u64::MAX; APART_MIN],
+            apart_stored: 0,
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -186,6 +217,8 @@ impl Bools {
         self.unique.fill(0);
         self.memo.fill([u32::MAX; 4]);
         self.memo_stored = 0;
+        self.apart.fill(u64::MAX);
+        self.apart_stored = 0;
         self.atoms.clear();
         self.born.clear();
         self.ids.clear();
@@ -209,6 +242,8 @@ impl Bools {
             unique: self.unique.clone(),
             memo: vec![[u32::MAX; 4]; MEMO_MIN],
             memo_stored: 0,
+            apart: vec![u64::MAX; APART_MIN],
+            apart_stored: 0,
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
@@ -486,9 +521,54 @@ impl Bools {
         found
     }
 
+    /// Whether every lane that satisfies `a` satisfies `b`: whether `a` and the negation of
+    /// `b` are [`Self::disjoint`], read off the nodes without making `a ∧ ¬b`.
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        self.disjoint(a, b, true)
+    }
+
+    /// Whether no lane satisfies both `a` and `b` (`b` negated where `neg`): whether
+    /// `a ∧ b` (`a ∧ ¬b`) is the constant false. The same Shannon expansion [`Self::ite`]
+    /// makes that node by, walked without making a node.
+    fn disjoint(&mut self, a: Bool, b: Bool, neg: bool) -> bool {
+        if a == Bool::FALSE {
+            return true;
+        }
+        if b == Bool::TRUE || b == Bool::FALSE {
+            // (`a` is not false: it meets a true `b` and no false one)
+            return (b == Bool::TRUE) == neg;
+        }
+        if a == Bool::TRUE {
+            // (`b`, no constant, holds in some lane and fails in another)
+            return false;
+        }
+        if a == b {
+            return neg;
+        }
+        let key = disjoint_key(a, b, neg);
+        let slot = apart_slot(key, self.apart.len());
+        if self.apart[slot] == key {
+            return true;
+        }
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let v = top(a).min(top(b));
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        if !(self.disjoint(a0, b0, neg) && self.disjoint(a1, b1, neg)) {
+            return false;
+        }
+        self.apart_stored += 1;
+        if self.apart_stored * 8 > self.apart.len() && self.apart.len() < APART_MAX {
+            let grown = (self.apart.len() * 4).min(APART_MAX);
+            let old = std::mem::replace(&mut self.apart, vec![u64::MAX; grown]);
+            for k in old.into_iter().filter(|&k| k != u64::MAX) {
+                let at = apart_slot(k, self.apart.len());
+                self.apart[at] = k;
+            }
+            self.apart_stored = 0;
+        }
+        let slot = apart_slot(key, self.apart.len());
+        self.apart[slot] = key;
+        true
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -577,11 +657,10 @@ impl Bools {
         let mut memo: Map<Bool, Bool> = Map::default();
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
             if self.implies(known, x) {
                 memo.clear();
                 b = self.restrict(b, v, true, &mut memo);
-            } else if self.implies(known, nx) {
+            } else if self.disjoint(known, x, false) {
                 memo.clear();
                 b = self.restrict(b, v, false, &mut memo);
             }
@@ -2027,6 +2106,16 @@ mod tests {
         unique_holds_every_node(&mut b);
     }
 
+    /// A memo grown to its cap, where it overwrites results it still needs, numbers the
+    /// nodes as the reference that forgets nothing.
+    #[test]
+    fn a_memo_at_its_cap_makes_no_other_node() {
+        let mut b = Bools::new();
+        same_as_reference(&mut b, 0x5851_F42D_4C95_7F2D, 16, 400_000, usize::MAX);
+        assert_eq!(b.memo.len(), MEMO_MAX, "the memo never reached its cap");
+        unique_holds_every_node(&mut b);
+    }
+
     #[test]
     fn cleared_is_new() {
         let mut b = Bools::new();
@@ -2040,6 +2129,53 @@ mod tests {
         let mut fresh = Bools::new();
         same_as_reference(&mut fresh, 0xE703_7ED1_A0B4_28DB, 9, 4_000, usize::MAX);
         assert_eq!(b.nodes, fresh.nodes);
+    }
+
+    /// `implies` and `disjoint`, which read the nodes, answer as the nodes `a ∧ ¬b` and `a ∧ b`
+    /// made in a copy of the table do: for random functions, the constants, a function and
+    /// itself, and a function and its negation; and they make no node.
+    #[test]
+    fn implication_read_off_the_nodes_is_the_made_nodes() {
+        let mut state = 0x6A09_E667_F3BC_C908_u64;
+        let mut b = Bools::new();
+        let mut pool: Vec<Bool> = vec![Bool::FALSE, Bool::TRUE];
+        for a in 0..9 {
+            pool.push(b.atom(Atom::Lane(Value(a)), a as usize));
+        }
+        for _ in 0..600 {
+            let mut pick = || pool[next(&mut state) as usize % pool.len()];
+            let (f, g) = (pick(), pick());
+            let r = match next(&mut state) % 3 {
+                0 => b.and(f, g),
+                1 => b.or(f, g),
+                _ => b.xor(f, g),
+            };
+            pool.push(r);
+        }
+        let nots: Vec<Bool> = pool.iter().map(|&y| b.not(y)).collect();
+        // (the nodes made for the answers go into a copy: the pool's numbers name the same
+        // functions there)
+        let mut made = b.same_nodes();
+        let nodes = b.nodes.len();
+        let mut checked = 0;
+        for i in 0..pool.len() {
+            for j in (0..pool.len()).step_by(7) {
+                let k = (i + j) % pool.len();
+                let (x, y, ny) = (pool[i], pool[k], nots[k]);
+                let want_implies = made.and(x, ny) == Bool::FALSE;
+                let want_apart = made.and(x, y) == Bool::FALSE;
+                assert_eq!(b.implies(x, y), want_implies, "{x:?} => {y:?}");
+                assert_eq!(b.disjoint(x, y, false), want_apart, "{x:?} and {y:?}");
+                assert_eq!(b.disjoint(x, y, true), want_implies);
+                assert!(b.implies(x, x) && b.disjoint(x, nots[i], false));
+                assert_eq!(b.implies(x, Bool::FALSE), x == Bool::FALSE);
+                assert!(b.implies(x, Bool::TRUE) && b.implies(Bool::FALSE, y));
+                assert_eq!(b.implies(Bool::TRUE, y), y == Bool::TRUE);
+                assert_eq!(b.nodes.len(), nodes, "a node made");
+                checked += 1;
+            }
+        }
+        assert!(checked > 5_000, "{checked}");
     }
 
     #[test]
